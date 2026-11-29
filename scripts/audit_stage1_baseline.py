@@ -269,6 +269,7 @@ def run_stage1_audit(
     checkpoint_path: Path = Path("checkpoints/stage1_d1_best.pt"),
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     out_dir: Path = Path("checkpoints/audit_s1_01"),
+    run_id: str = "S1-01",
     score_thr: float = 0.25,
     seed: int = 42,
     device_pref: str = "auto",
@@ -326,7 +327,7 @@ def run_stage1_audit(
     render_error_grid(valid_ds, preds_nms, gt_xyxy_list, worst_fp, mode="fp", out_path=fp_grid_path, score_thr=score_thr)
 
     report = {
-        "run_id": "S1-01",
+        "run_id": run_id,
         "split": "valid (clean Group Split — 0% test touched)",
         "seed": seed,
         "best_epoch": int(ckpt["epoch"]),
@@ -349,7 +350,7 @@ def run_stage1_audit(
         },
     }
 
-    report_path = out_dir / "s1_01_audit_report.json"
+    report_path = out_dir / f"{run_id.lower().replace('-', '_')}_audit_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     beh = slicing_nms["behavior_class_recall"]
@@ -357,7 +358,7 @@ def run_stage1_audit(
     fp_tax = slicing_nms["fp_taxonomy"]
 
     print("=" * 90)
-    print(f"[AUDIT S1-01 | Stage1BaselineD1] split=valid ({len(valid_ds):,} imgs, {slicing_nms['num_gt']:,} GT) | Best Epoch={ckpt['epoch']}")
+    print(f"[AUDIT {run_id} | Stage1] split=valid ({len(valid_ds):,} imgs, {slicing_nms['num_gt']:,} GT) | Best Epoch={ckpt['epoch']}")
     print("=" * 90)
     print(f"  1. TỔNG THỂ (@score_thr={score_thr}):")
     print(f"     - Person Recall         : {slicing_nms['person_recall']*100:6.2f}% ({slicing_nms['tp']}/{slicing_nms['num_gt']})")
@@ -388,6 +389,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/stage1_d1_best.pt"))
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/audit_s1_01"))
+    parser.add_argument("--run-id", type=str, default="S1-01")
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
@@ -397,6 +399,7 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
         manifest_path=args.manifest,
         out_dir=args.out_dir,
+        run_id=args.run_id,
         score_thr=args.score_thr,
         seed=args.seed,
         device_pref=args.device,
