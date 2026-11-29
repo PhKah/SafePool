@@ -46,7 +46,7 @@
 | Run ID | Ngày | Owner | Phiên bản / WP | 1 Thay đổi chính | `Drowning` Recall | `Out-of-water` Recall | `Swimming` Recall | Macro F1 | FAR | Params / FLOPs / Size | Chi tiết Run | Trạng thái |
 | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `S2-00` | 2026-11-23 | Khánh | `WP-2.2` Sanity | Mạng mồi `TinyStage2Probe`, 1 batch `12` ROI (`4/lớp`), no reg/aug, 50 ep | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `0.0%` | `26.7K` / — / — | [`S2-00`](run_logs/S2-00_sanity_stage2.md) | **PASSED Gate 2** |
-| `S2-01` | — | — | `WP-3.1` `M1` | Baseline CNN tối giản + GAP + `CrossEntropyLoss` | — | — | — | — | — | — | — | *Mốc Baseline* |
+| `S2-01` | 2026-11-29 | TV3-4 | `WP-3.1` `M1` | Baseline CNN tối giản + GAP + `CrossEntropyLoss` | `82.0%` | `73.7%` | `84.0%` | `79.4%` | `15.3%` | `1.18M` / `0.117 G` / `4.52 MiB` | [`S2-01`](run_logs/S2-01_<ten>_baseline.md) | **Mốc Baseline — chờ Lead duyệt** |
 
 ---
 
