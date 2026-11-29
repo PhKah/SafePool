@@ -101,7 +101,7 @@ Mọi quyết định thiết kế trong `Stage1BaselineD1` ([`src/models/stage1
 
 ### 5.2. Phụ Lục Kiểm Thử Đa Chiều & Soi Trực Quan 30 Mẫu Lỗi (Theo Chuẩn Mới `Specs/experiment_log.md`)
 
-> Tái lập tự động bằng lệnh: `python3 -m scripts.audit_stage1_baseline` *(chỉ chạy trên `valid` sạch, `seed=42`, `0%` chạm `test`; báo cáo JSON & lưới ảnh lưu tại `checkpoints/audit_s1_01/`, xem trực quan tại `notebooks/stage1_d1_audit_experiment_log.ipynb`)*.
+> Tái lập tự động bằng lệnh: `python3 -m scripts.audit_stage1_baseline` *(chỉ chạy trên `valid` sạch, `seed=42`, `0%` chạm `test`; báo cáo JSON & lưới ảnh lưu cục bộ tại `checkpoints/audit_s1_01/`)*.
 
 #### A. Bảng Slicing Metrics đầy đủ (`@score_thr = 0.25`, `IoU ≥ 0.50`)
 
@@ -139,6 +139,9 @@ Mọi quyết định thiết kế trong `Stage1BaselineD1` ([`src/models/stage1
   1. **Ứng viên 1 (`S1-02` — Photometric & Geometric Pool Augmentation, `+0` FLOPs suy luận):**
      - *1 biến thay đổi:* Bật `RandomHorizontalFlip` + `ColorJitter(brightness=0.4, contrast=0.4, saturation=0.4, hue=0.1)` + `RandomScale/Translate` (tuyệt đối không `VerticalFlip`) để chữa trực tiếp nhóm lỗi tối đen (`valid[1608]`), lóa trắng (`valid[1614]`), lệch màu (`valid[227]`) và quá khớp sau Epoch 11.
      - *Ngưỡng Đạt (`Accepted`):* `mAP@50` tăng **`≥ +3.0%`** (`≥ 43.2%`), `Person Recall` & `0: Drowning Recall` tăng **`≥ +2.0%`**, `Params/FLOPs` giữ nguyên `1.07M / 2.80G`. *Bác bỏ (`Rejected`)* nếu không đạt ngưỡng trên.
-  2. **Ứng viên 2 (`S1-03` — Lightweight 2-Scale FPN `52×52 + 26×26` + Multi-cell/IoU-aware Assignment):**
-     - *1 biến thay đổi:* Thêm nhánh `52×52` (`stride = 8 px`) và cải tiến gán nhãn quanh tâm để chữa trực tiếp `572` ca lệch biên `0.25 ≤ IoU < 0.50`, mục tiêu `10–16 px` (`valid[1578, 318]`) và `3,470` hộp dư quanh người.
-     - *Ngưỡng Đạt (`Accepted`):* `mAP@50` tăng **`≥ +5.0%`**, `Small-box Recall` & `Crowded Recall` tăng **`≥ +4.0%`**, giữ chặt trong trần `STAGE1_BUDGET` (`≤ 2.2M params`, `≤ 4.5 GFLOPs`, `≤ 18 ms`).
+  2. **Ứng viên 2 (`S1-03` — Lightweight 2-Scale FPN `52×52 + 26×26`, cô lập riêng biến kiến trúc):**
+     - *1 biến thay đổi:* Thêm nhánh `52×52` (`stride = 8 px`) giữ nguyên hàm Loss để chữa trực tiếp `572` ca lệch biên `0.25 ≤ IoU < 0.50`, mục tiêu `10–16 px` (`valid[1578, 318]`) và cảnh đông `Crowded Recall = 59.49%`.
+     - *Ngưỡng Đạt (`Accepted`):* `mAP@50` tăng **`≥ +4.0%`**, `Small-box Recall` & `Crowded Recall` tăng **`≥ +4.0%`**, giữ chặt trong trần `STAGE1_BUDGET` (`≤ 2.2M params`, `≤ 4.5 GFLOPs`, `≤ 18 ms`).
+  3. **Ứng viên 3 (`S1-04` — IoU-aware Objectness / Multi-cell Assignment, cô lập riêng biến hàm Loss):**
+     - *1 biến thay đổi:* Cải tiến nhánh Objectness / gán nhãn quanh tâm (giữ nguyên kiến trúc của Run trước) để triệt tiêu `3,470 / 7,800` (`44.5%` FP) hộp kép vây quanh người thật và cứu `101` ca FN điểm thấp `< 0.25`.
+     - *Ngưỡng Đạt (`Accepted`):* `Precision (@0.25)` tăng **`≥ +5.0%`**, `mAP@50` tăng **`≥ +2.0%`**, `0: Drowning Recall` giảm `≤ 1.0%`.

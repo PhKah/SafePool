@@ -4,10 +4,11 @@
 # Bỏ qua file chứa biến môi trường, API keys, mật khẩu
 .env
 
-# Bỏ qua các file tạm của Python và Jupyter Notebook
+# Bỏ qua các file tạm của Python và Jupyter Notebook cá nhân
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+notebooks/
 .pytest_cache/
 .vscode/
 # Bỏ qua thư mục chứa thư viện và dependencies
