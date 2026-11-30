@@ -8,7 +8,7 @@
 - [Đặc tả yêu cầu tối thiểu (`bare_minimum.md`)](Specs/bare_minimum.md)
 - [Đặc tả bộ dữ liệu & EDA (`dataset_specs.md`)](Specs/dataset_specs.md)
 - [Lộ trình 5 giai đoạn 2-Stage From Scratch (`roadmap.md`)](Specs/roadmap.md)
-- [Nhật ký thực nghiệm nhóm (`experiment_log.md`)](Specs/experiment_log.md)
+- [Bộ quy tắc thực nghiệm (`experiment_rules.md`)](Specs/experiment_rules.md) & [Nhật ký thực nghiệm Stage 1 (`experiment_log_stage1.md`)](Specs/experiment_log_stage1.md)
 
 ---
 
