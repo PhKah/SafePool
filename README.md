@@ -8,7 +8,7 @@
 - [Đặc tả yêu cầu tối thiểu (`bare_minimum.md`)](Specs/bare_minimum.md)
 - [Đặc tả bộ dữ liệu & EDA (`dataset_specs.md`)](Specs/dataset_specs.md)
 - [Lộ trình 5 giai đoạn 2-Stage From Scratch (`roadmap.md`)](Specs/roadmap.md)
-- [Nhật ký thực nghiệm nhóm (`experiment_log.md`)](Specs/experiment_log.md)
+- [Bộ quy tắc thực nghiệm (`experiment_rules.md`)](Specs/experiment_rules.md) & [Nhật ký thực nghiệm Stage 1 (`experiment_log_stage1.md`)](Specs/experiment_log_stage1.md)
 
 ---
 
@@ -138,6 +138,9 @@ python -m src.train_stage1
 # Chạy thử nhanh vài batch (smoke test ~10 giây, không ghi đè checkpoint chính)
 python -m src.train_stage1 --epochs 2 --max-batches 5 \
     --checkpoint checkpoints/tmp_s1.pt --summary checkpoints/tmp_s1.json
+
+# Kiểm thử cắt lát đa chiều (Slicing Metrics) & xuất 30 mẫu lỗi tệ nhất trên tập valid sạch
+python -m scripts.audit_stage1_baseline
 ```
 
 ### 4. Huấn luyện & Đánh giá Stage 2 — ROI Behavior Classifier (`M1` Baseline)

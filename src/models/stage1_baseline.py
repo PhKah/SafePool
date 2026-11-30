@@ -322,31 +322,12 @@ def soft_nms_xyxy(
     return out_boxes[order], out_scores[order]
 
 
-@torch.no_grad()
-def decode_stage1_outputs(
-    preds: torch.Tensor,
-    score_thr: float = 0.05,
-    nms_iou_thr: float = 0.5,
-    top_k: int = 100,
-    max_detections: int = 30,
-    nms_type: str = "nms",
-    soft_nms_sigma: float = 0.5,
-) -> List[Dict[str, np.ndarray]]:
-    """
-    Giải mã 100% vector hóa tensor `[B, 5, H, W]` trên thiết bị song song (GPU/MPS),
-    lọc ngưỡng tiên nghiệm + giới hạn `top_k` rồi chạy NMS / Soft-NMS.
-
-    Trả về danh sách `B` phần tử `{"boxes": np.ndarray (K, 4), "scores": np.ndarray (K,)}`
-    theo chuẩn tọa độ chuẩn hóa `[x1, y1, x2, y2] ∈ [0, 1]` khớp trực tiếp `src.metrics.detection_metrics`.
-    """
-    if nms_type not in {"nms", "soft_nms"}:
-        raise ValueError(f"nms_type không hợp lệ: {nms_type}. Chọn 'nms' hoặc 'soft_nms'.")
-
+def _decode_single_grid(preds: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Giải mã vector hóa 1 tensor lưới `[B, 5, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
     bs, _, grid_h, grid_w = preds.shape
     device = preds.device
     dtype = preds.dtype
 
-    # 1. Giải mã toàn bộ lưới bằng broadcasting song song trên GPU/MPS (0 vòng lặp theo ô lưới)
     scores_all = torch.sigmoid(preds[:, 0])        # [B, H, W]
     box_sig = torch.sigmoid(preds[:, 1:5])         # [B, 4, H, W]
 
@@ -365,8 +346,43 @@ def decode_stage1_outputs(
     x2 = (cx + 0.5 * bw).clamp(0.0, 1.0)
     y2 = (cy + 0.5 * bh).clamp(0.0, 1.0)
 
-    boxes_flat = torch.stack([x1, y1, x2, y2], dim=-1).reshape(bs, -1, 4)  # [B, H*W, 4]
-    scores_flat = scores_all.reshape(bs, -1)                               # [B, H*W]
+    boxes_flat = torch.stack([x1, y1, x2, y2], dim=-1).reshape(bs, -1, 4)
+    scores_flat = scores_all.reshape(bs, -1)
+    return boxes_flat, scores_flat
+
+
+@torch.no_grad()
+def decode_stage1_outputs(
+    preds: torch.Tensor | Sequence[torch.Tensor],
+    score_thr: float = 0.05,
+    nms_iou_thr: float = 0.5,
+    top_k: int = 100,
+    max_detections: int = 30,
+    nms_type: str = "nms",
+    soft_nms_sigma: float = 0.5,
+) -> List[Dict[str, np.ndarray]]:
+    """
+    Giải mã 100% vector hóa cho cả mô hình 1-Head (`Tensor [B, 5, H, W]`) lẫn đa-Head FPN
+    (`Tuple/List` các tensor `[B, 5, H_s, W_s]`) trên thiết bị song song (GPU/MPS),
+    hợp nhất ứng viên, lọc `top_k` theo lô rồi chạy NMS / Soft-NMS.
+
+    Trả về danh sách `B` phần tử `{"boxes": np.ndarray (K, 4), "scores": np.ndarray (K,)}`
+    theo chuẩn tọa độ chuẩn hóa `[x1, y1, x2, y2] ∈ [0, 1]` khớp trực tiếp `src.metrics.detection_metrics`.
+    """
+    if nms_type not in {"nms", "soft_nms"}:
+        raise ValueError(f"nms_type không hợp lệ: {nms_type}. Chọn 'nms' hoặc 'soft_nms'.")
+
+    # 1. Giải mã từng mức lưới bằng broadcasting song song trên GPU/MPS (0 vòng lặp theo ô lưới)
+    if isinstance(preds, (tuple, list)):
+        if len(preds) == 0:
+            raise ValueError("Danh sách tensor đầu ra rỗng")
+        decoded_scales = [_decode_single_grid(p) for p in preds]
+        boxes_flat = torch.cat([b for b, _ in decoded_scales], dim=1)
+        scores_flat = torch.cat([s for _, s in decoded_scales], dim=1)
+        bs = boxes_flat.shape[0]
+    else:
+        boxes_flat, scores_flat = _decode_single_grid(preds)
+        bs = boxes_flat.shape[0]
 
     # 2. Batched Top-K ngay trên GPU/MPS (1 phép toán SIMD cho cả batch, chỉ truyền <= B*top_k phần tử về CPU)
     num_cells = scores_flat.shape[1]

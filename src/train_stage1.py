@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -27,10 +28,12 @@ PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from src.datasets.stage1_augment import AugmentedStage1Dataset, Stage1PoolAugmentation
 from src.datasets.stage1_dataset import (
     DEFAULT_MANIFEST_PATH,
     Stage1Dataset,
@@ -43,6 +46,7 @@ from src.models.stage1_baseline import (
     Stage1BaselineLoss,
     decode_stage1_outputs,
 )
+from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_small_box_recall,
@@ -180,6 +184,13 @@ def _default_num_workers() -> int:
     return 0 if os.name == "nt" else 4
 
 
+def _seed_worker(worker_id: int) -> None:
+    """Đảm bảo các tiến trình DataLoader worker sinh augmentation ngẫu nhiên độc lập nhưng tái lập 100%."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
 def _build_stage1_loader(
     manifest_path: Path,
     split: str,
@@ -187,13 +198,21 @@ def _build_stage1_loader(
     shuffle: bool,
     num_workers: int,
     seed: int,
+    augment_mode: str = "none",
 ) -> DataLoader:
-    """Tạo DataLoader từ `Stage1Dataset` với `persistent_workers` để tránh spawn lại mỗi epoch trên macOS."""
-    dataset = Stage1Dataset(
+    """Tạo DataLoader từ `Stage1Dataset` (bọc `AugmentedStage1Dataset` nếu `split='train'` và `augment_mode='pool'`)."""
+    base_dataset = Stage1Dataset(
         manifest_path=manifest_path,
         split=split,
-        transform=None,  # Tắt augmentation ở mốc D1 Baseline (tuyệt đối không bật VerticalFlip)
+        transform=None,
     )
+    if split == "train" and augment_mode == "pool":
+        dataset = AugmentedStage1Dataset(base_dataset, Stage1PoolAugmentation())
+    elif augment_mode in {"none", "pool"}:
+        dataset = base_dataset
+    else:
+        raise ValueError(f"augment_mode không hợp lệ: {augment_mode}. Chọn 'none' hoặc 'pool'.")
+
     generator = torch.Generator().manual_seed(seed)
     return DataLoader(
         dataset,
@@ -202,12 +221,23 @@ def _build_stage1_loader(
         num_workers=num_workers,
         collate_fn=stage1_collate_fn,
         generator=generator,
+        worker_init_fn=_seed_worker if num_workers > 0 else None,
         persistent_workers=(num_workers > 0),
     )
 
 
+def build_stage1_model_and_loss(arch: str = "d1") -> tuple[nn.Module, nn.Module]:
+    """Khởi tạo kiến trúc Stage 1 (`d1` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    if arch == "d1":
+        return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch == "d2_fpn":
+        return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
+    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1' hoặc 'd2_fpn'.")
+
+
 def run_stage1_training(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    arch: str = "d1",
     epochs: int = 40,
     batch_size: int = 16,
     lr: float = 1e-3,
@@ -215,6 +245,8 @@ def run_stage1_training(
     grad_clip: float = 5.0,
     patience: int = 10,
     warmup_epochs: int = 12,
+    augment: str = "none",
+    run_id: str = "S1-01",
     num_workers: Optional[int] = None,
     seed: int = 42,
     device_pref: str = "auto",
@@ -222,7 +254,7 @@ def run_stage1_training(
     summary_path: Optional[Path] = Path("checkpoints/stage1_d1_summary.json"),
     max_batches: Optional[int] = None,
 ) -> Dict[str, object]:
-    """Chạy huấn luyện đầy đủ Baseline `D1` (`S1-01`) + đo Edge AI + so sánh NMS vs Soft-NMS."""
+    """Chạy huấn luyện Stage 1 (`S1-01` hoặc các vòng `EXP-SLOT`) + đo Edge AI + so sánh NMS vs Soft-NMS."""
     set_seed(seed)
     device = get_device(device_pref)
     workers = _default_num_workers() if num_workers is None else num_workers
@@ -234,6 +266,7 @@ def run_stage1_training(
         shuffle=True,
         num_workers=workers,
         seed=seed,
+        augment_mode=augment,
     )
     valid_loader = _build_stage1_loader(
         manifest_path=manifest_path,
@@ -242,10 +275,11 @@ def run_stage1_training(
         shuffle=False,
         num_workers=workers,
         seed=seed,
+        augment_mode="none",
     )
 
-    model = Stage1BaselineD1().to(device)
-    criterion = Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    model, criterion = build_stage1_model_and_loss(arch=arch)
+    model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=1e-5
@@ -264,7 +298,7 @@ def run_stage1_training(
     )
 
     print("=" * 88)
-    print(f"[S1-01] TRAIN STAGE 1 BASELINE D1 | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
+    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
     print(
         f"  Edge Profile: Params={edge_info['total_params']:,} ({edge_info['params_m']}M) | "
         f"FLOPs={edge_info['gflops']} GFLOPs | Size={edge_info['size_mb']} MB | "
@@ -314,6 +348,9 @@ def run_stage1_training(
                     "model_state_dict": model.state_dict(),
                     "val_metrics": val_out,
                     "config": {
+                        "run_id": run_id,
+                        "arch": arch,
+                        "augment": augment,
                         "epochs": epochs,
                         "batch_size": batch_size,
                         "lr": lr,
@@ -385,7 +422,7 @@ def run_stage1_training(
     edge_info["checkpoint_file_mb"] = round(ckpt_file_mb, 4)
 
     print("=" * 88)
-    print(f"[KẾT QUẢ CUỐI S1-01] Best Epoch = {best_epoch} | Tổng thời gian = {total_min:.2f} phút")
+    print(f"[KẾT QUẢ CUỐI {run_id}] Best Epoch = {best_epoch} | Tổng thời gian = {total_min:.2f} phút")
     print(
         f"  [Standard NMS] Person Recall = {best_nms['person_recall']*100:.2f}% | "
         f"mAP@50 = {best_nms['map50']*100:.2f}% | Small-box Recall (<32²) = {best_nms['small_box_recall']*100:.2f}% "
@@ -399,7 +436,9 @@ def run_stage1_training(
     print("=" * 88)
 
     summary = {
-        "run_id": "S1-01",
+        "run_id": run_id,
+        "arch": arch,
+        "augment": augment,
         "device": str(device),
         "best_epoch": best_epoch,
         "epochs_ran": len(history),
@@ -419,8 +458,9 @@ def run_stage1_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="WP-3.2: Huấn luyện Stage 1 Baseline D1 (S1-01)")
+    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn"], default="d1")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -428,6 +468,8 @@ def main() -> None:
     parser.add_argument("--grad-clip", type=float, default=5.0)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--warmup-epochs", type=int, default=12)
+    parser.add_argument("--augment", type=str, choices=["none", "pool"], default="none")
+    parser.add_argument("--run-id", type=str, default="S1-01")
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
@@ -438,6 +480,7 @@ def main() -> None:
 
     run_stage1_training(
         manifest_path=args.manifest,
+        arch=args.arch,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
@@ -445,6 +488,8 @@ def main() -> None:
         grad_clip=args.grad_clip,
         patience=args.patience,
         warmup_epochs=args.warmup_epochs,
+        augment=args.augment,
+        run_id=args.run_id,
         num_workers=args.num_workers,
         seed=args.seed,
         device_pref=args.device,
