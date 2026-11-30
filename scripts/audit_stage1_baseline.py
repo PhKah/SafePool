@@ -40,6 +40,7 @@ from src.datasets.stage1_dataset import DEFAULT_MANIFEST_PATH, Stage1Dataset, st
 from src.engine.trainer import get_device, move_to_device, set_seed
 from src.metrics import CLASS_NAMES, box_iou_xyxy, detection_metrics
 from src.models.stage1_baseline import Stage1BaselineD1, decode_stage1_outputs
+from src.models.stage1_fpn import Stage1FPND2
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_stage1_slicing_metrics,
@@ -270,6 +271,7 @@ def run_stage1_audit(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     out_dir: Path = Path("checkpoints/audit_s1_01"),
     run_id: str = "S1-01",
+    arch: str = "auto",
     score_thr: float = 0.25,
     seed: int = 42,
     device_pref: str = "auto",
@@ -278,7 +280,13 @@ def run_stage1_audit(
     device = get_device(device_pref)
 
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    model = Stage1BaselineD1().to(device)
+    resolved_arch = ckpt.get("config", {}).get("arch", "d1") if arch == "auto" else arch
+    if resolved_arch == "d1":
+        model: torch.nn.Module = Stage1BaselineD1().to(device)
+    elif resolved_arch == "d2_fpn":
+        model = Stage1FPND2().to(device)
+    else:
+        raise ValueError(f"arch không hợp lệ: {resolved_arch}")
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
 
@@ -286,18 +294,19 @@ def run_stage1_audit(
     raw_classes = load_raw_behavior_classes_for_manifest(valid_ds)
     loader = DataLoader(valid_ds, batch_size=32, shuffle=False, num_workers=0, collate_fn=stage1_collate_fn)
 
-    raw_outputs_list: List[torch.Tensor] = []
+    preds_nms: List[dict] = []
+    preds_soft: List[dict] = []
     gt_xyxy_list: List[dict] = []
     with torch.inference_mode():
         for imgs, tgts in loader:
             preds_raw = model(move_to_device(imgs, device))
-            raw_outputs_list.append(preds_raw.cpu())
+            preds_nms.extend(
+                decode_stage1_outputs(preds_raw, score_thr=0.05, nms_iou_thr=0.5, top_k=100, max_detections=30, nms_type="nms")
+            )
+            preds_soft.extend(
+                decode_stage1_outputs(preds_raw, score_thr=0.05, soft_nms_sigma=0.5, top_k=100, max_detections=30, nms_type="soft_nms")
+            )
             gt_xyxy_list.extend(targets_yolo_to_xyxy(tgts))
-    raw_all = torch.cat(raw_outputs_list, dim=0)
-
-    # Giải mã với Standard NMS và Gaussian Soft-NMS
-    preds_nms = decode_stage1_outputs(raw_all, score_thr=0.05, nms_iou_thr=0.5, top_k=100, max_detections=30, nms_type="nms")
-    preds_soft = decode_stage1_outputs(raw_all, score_thr=0.05, soft_nms_sigma=0.5, top_k=100, max_detections=30, nms_type="soft_nms")
 
     det_nms = detection_metrics(preds_nms, gt_xyxy_list, iou_thr=0.5, score_thr=score_thr)
     det_soft = detection_metrics(preds_soft, gt_xyxy_list, iou_thr=0.5, score_thr=score_thr)
@@ -328,6 +337,7 @@ def run_stage1_audit(
 
     report = {
         "run_id": run_id,
+        "arch": resolved_arch,
         "split": "valid (clean Group Split — 0% test touched)",
         "seed": seed,
         "best_epoch": int(ckpt["epoch"]),
@@ -390,6 +400,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/audit_s1_01"))
     parser.add_argument("--run-id", type=str, default="S1-01")
+    parser.add_argument("--arch", type=str, choices=["auto", "d1", "d2_fpn"], default="auto")
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
@@ -400,6 +411,7 @@ def main() -> None:
         manifest_path=args.manifest,
         out_dir=args.out_dir,
         run_id=args.run_id,
+        arch=args.arch,
         score_thr=args.score_thr,
         seed=args.seed,
         device_pref=args.device,

@@ -46,6 +46,7 @@ from src.models.stage1_baseline import (
     Stage1BaselineLoss,
     decode_stage1_outputs,
 )
+from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_small_box_recall,
@@ -225,8 +226,18 @@ def _build_stage1_loader(
     )
 
 
+def build_stage1_model_and_loss(arch: str = "d1") -> tuple[nn.Module, nn.Module]:
+    """Khởi tạo kiến trúc Stage 1 (`d1` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    if arch == "d1":
+        return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch == "d2_fpn":
+        return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
+    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1' hoặc 'd2_fpn'.")
+
+
 def run_stage1_training(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    arch: str = "d1",
     epochs: int = 40,
     batch_size: int = 16,
     lr: float = 1e-3,
@@ -267,8 +278,8 @@ def run_stage1_training(
         augment_mode="none",
     )
 
-    model = Stage1BaselineD1().to(device)
-    criterion = Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    model, criterion = build_stage1_model_and_loss(arch=arch)
+    model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=1e-5
@@ -287,7 +298,7 @@ def run_stage1_training(
     )
 
     print("=" * 88)
-    print(f"[{run_id}] TRAIN STAGE 1 | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
+    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
     print(
         f"  Edge Profile: Params={edge_info['total_params']:,} ({edge_info['params_m']}M) | "
         f"FLOPs={edge_info['gflops']} GFLOPs | Size={edge_info['size_mb']} MB | "
@@ -338,6 +349,7 @@ def run_stage1_training(
                     "val_metrics": val_out,
                     "config": {
                         "run_id": run_id,
+                        "arch": arch,
                         "augment": augment,
                         "epochs": epochs,
                         "batch_size": batch_size,
@@ -425,6 +437,7 @@ def run_stage1_training(
 
     summary = {
         "run_id": run_id,
+        "arch": arch,
         "augment": augment,
         "device": str(device),
         "best_epoch": best_epoch,
@@ -445,8 +458,9 @@ def run_stage1_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="WP-3.2: Huấn luyện Stage 1 Baseline D1 (S1-01)")
+    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn"], default="d1")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -466,6 +480,7 @@ def main() -> None:
 
     run_stage1_training(
         manifest_path=args.manifest,
+        arch=args.arch,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
