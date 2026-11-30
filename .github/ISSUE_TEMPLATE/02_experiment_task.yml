@@ -8,7 +8,7 @@ body:
       value: |
         Dùng mẫu này để **Claim Run ID** trước khi chạy thử nghiệm ở G2–G4.
         Mỗi thử nghiệm chỉ thay đổi **1 yếu tố chính** và đánh giá trên **clean Group Split**.
-        Sau khi chạy xong, tạo file Run Log theo `Specs/run_logs/_template.md` và mở PR để Lead duyệt vào `Specs/experiment_log.md`.
+        Sau khi chạy xong, tạo file Run Log theo `Specs/run_logs/_template.md` (tuân thủ `Specs/experiment_rules.md`) và mở PR cập nhật vào bảng thực nghiệm của Stage tương ứng (`experiment_log_stage1.md` / `experiment_log_stage2.md`).
 
   - type: dropdown
     id: stage
@@ -25,7 +25,7 @@ body:
     id: run_id
     attributes:
       label: "Run ID & Slot liên kết"
-      description: "Lấy Run ID kế tiếp chưa trùng trong Specs/experiment_log.md."
+      description: "Lấy Run ID kế tiếp chưa trùng trong experiment_log_stage1.md / experiment_log_stage2.md."
       placeholder: "S2-02 (EXP-SLOT-1)"
     validations:
       required: true

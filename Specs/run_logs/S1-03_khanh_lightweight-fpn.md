@@ -1,6 +1,6 @@
 # Run S1-03: Bổ Sung Cổ Top-Down FPN Nhẹ 2-Head (`52×52` + `26×26` — `Stage1FPND2`)
 
-> **Quy tắc:** Nhật ký thực nghiệm bất biến (*Append-only*) theo chuẩn [`Specs/run_logs/_template.md`](_template.md) & [`Specs/experiment_log.md`](../experiment_log.md).
+> **Quy tắc:** Nhật ký thực nghiệm bất biến (*Append-only*) theo chuẩn [`Specs/run_logs/_template.md`](_template.md) & [`Specs/experiment_rules.md`](../experiment_rules.md).
 
 ---
 
@@ -67,7 +67,7 @@
 ## 4. Phân Tích Lỗi & Kết Luận Thực Nghiệm (Empirical Falsification & Decision)
 
 ### 4.1. Tại sao `P3 (52×52)` tăng mạnh `Small-box Recall` (lên tới `72.61%` ở Ep 22) nhưng lại kéo tụt `mAP@50` (`-3.19%`) và `Drowning Recall`?
-Thực nghiệm `S1-03` là minh chứng điển hình cho **Nguyên tắc 2 trong `Specs/experiment_log.md`**: một nâng cấp kiến trúc hợp lý trên lý thuyết đã phát sinh **3 hiệu ứng phụ thực tế** khi kiểm tra trên dữ liệu và ảnh lỗi (`checkpoints/audit_s1_03/worst_15_background_fp.png`):
+Thực nghiệm `S1-03` là minh chứng điển hình cho **Nguyên tắc 2 trong `Specs/experiment_rules.md`**: một nâng cấp kiến trúc hợp lý trên lý thuyết đã phát sinh **3 hiệu ứng phụ thực tế** khi kiểm tra trên dữ liệu và ảnh lỗi (`checkpoints/audit_s1_03/worst_15_background_fp.png`):
 
 1. **Hiệu ứng phụ #1 — Phân mảnh bộ phận cơ thể (*Sub-part Fragmentation*) từ Head `P3 (52×52)`:**
    - Soi trực tiếp `valid[1684]` và `valid[418]` trong `worst_15_background_fp.png`: trên nạn nhân đuối nước có sải tay vùng vẫy rộng (`GT` lớn `~220×220 px`), Head `P3 (52×52)` có vùng nhìn nhỏ đã **bắt riêng bàn tay hoặc chỏm đầu đang đập nước thành một hộp nhỏ sắc nét với điểm tự tin cực cao (`score = 0.94`, `IoU = 0.06` so với hộp toàn thân)**.
