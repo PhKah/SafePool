@@ -138,6 +138,7 @@ def benchmark_latency_fps(
     warmup: int = 15,
     runs: int = 60,
     postprocess_fn: Optional[Callable[[torch.Tensor], object]] = None,
+    sample_inputs: Optional[Sequence[torch.Tensor]] = None,
 ) -> Dict[str, float]:
     """
     Đo độ trễ suy luận (ms/frame) và tốc độ khung hình (FPS) có đồng bộ phần cứng CUDA/MPS.
@@ -150,22 +151,27 @@ def benchmark_latency_fps(
         except StopIteration:
             device = torch.device("cpu")
 
-    dummy = torch.rand(input_shape, dtype=torch.float32, device=device)
+    if sample_inputs is None:
+        inputs = [torch.rand(input_shape, dtype=torch.float32, device=device)]
+    else:
+        if not sample_inputs or any(tuple(image.shape) != input_shape for image in sample_inputs):
+            raise ValueError("sample_inputs cần các tensor có shape đúng bằng input_shape")
+        inputs = [image.to(device=device, dtype=torch.float32) for image in sample_inputs]
     timings_ms: List[float] = []
 
     try:
         model.eval()
         with torch.inference_mode():
-            for _ in range(warmup):
-                out = model(dummy)
+            for index in range(warmup):
+                out = model(inputs[index % len(inputs)])
                 if postprocess_fn is not None:
                     postprocess_fn(out)
             _sync_device(device)
 
-            for _ in range(runs):
+            for index in range(runs):
                 _sync_device(device)
                 t0 = time.perf_counter()
-                out = model(dummy)
+                out = model(inputs[index % len(inputs)])
                 if postprocess_fn is not None:
                     postprocess_fn(out)
                 _sync_device(device)
@@ -186,6 +192,12 @@ def benchmark_latency_fps(
     }
 
 
+def sample_stage1_latency_inputs(dataset, sample_count: int = 16) -> list[torch.Tensor]:
+    """Lấy mẫu ảnh valid cách đều, mỗi đầu vào có batch size 1."""
+    indices = np.linspace(0, len(dataset) - 1, min(sample_count, len(dataset)), dtype=int)
+    return [dataset[int(index)][0].unsqueeze(0) for index in indices]
+
+
 def profile_edge_model(
     model: nn.Module,
     input_shape: Tuple[int, int, int, int] = (1, 3, 416, 416),
@@ -195,6 +207,7 @@ def profile_edge_model(
     warmup: int = 15,
     runs: int = 60,
     budget: Optional[Dict[str, float]] = STAGE1_BUDGET,
+    sample_inputs: Optional[Sequence[torch.Tensor]] = None,
 ) -> Dict[str, object]:
     """Đo trọn gói 4 chỉ số Edge AI và kiểm tra đối chiếu với trần ngân sách."""
     p_info = count_parameters(model)
@@ -207,6 +220,7 @@ def profile_edge_model(
         warmup=warmup,
         runs=runs,
         postprocess_fn=postprocess_fn,
+        sample_inputs=sample_inputs,
     )
 
     within_budget = True
@@ -219,6 +233,8 @@ def profile_edge_model(
         )
 
     return {
+        "latency_input": "valid_images" if sample_inputs is not None else "synthetic",
+        "latency_input_count": min(len(sample_inputs), runs) if sample_inputs is not None else 1,
         "total_params": p_info["total_params"],
         "trainable_params": p_info["trainable_params"],
         "params_m": round(p_info["total_params"] / 1e6, 4),
@@ -315,6 +331,17 @@ def compute_small_box_recall(
     }
 
 
+def classify_stage1_missed_box(max_iou_at_thr: float, max_iou_any: float, iou_thr: float = 0.5) -> str:
+    """Phân nhóm GT chưa ghép, dựa trên các box đã qua hậu xử lý."""
+    if max_iou_at_thr >= iou_thr:
+        return "match_conflict_at_iou_thr"
+    if max_iou_at_thr >= 0.25:
+        return "poor_loc_025_050"
+    if max_iou_any >= iou_thr:
+        return "low_score_below_thr"
+    return "complete_miss_under_025"
+
+
 def compute_stage1_slicing_metrics(
     preds: Sequence[dict],
     targets: Sequence[dict],
@@ -345,9 +372,10 @@ def compute_stage1_slicing_metrics(
     num_crowded_gt, matched_crowded_gt = 0, 0
     num_sparse_gt, matched_sparse_gt = 0, 0
 
-    fn_poor_loc = 0        # Có hộp dự đoán score >= score_thr đạt 0.25 <= IoU < 0.50
-    fn_low_score = 0       # Có hộp dự đoán 0.05 <= score < score_thr đạt IoU >= 0.50
-    fn_complete_miss = 0   # Không có hộp nào khớp vùng (IoU < 0.25)
+    fn_taxonomy = dict.fromkeys((
+        "poor_loc_025_050", "low_score_below_thr", "complete_miss_under_025", "match_conflict_at_iou_thr",
+    ), 0)
+    fn_by_class = {c: fn_taxonomy.copy() for c in (0, 1, 2)}
 
     fp_duplicate_cluster = 0  # Hộp thừa có IoU >= 0.10 với ít nhất 1 GT (dư quanh người thật)
     fp_background_noise = 0   # Hộp thừa hoàn toàn ở vùng nền nước/thành bể (IoU < 0.10 với mọi GT)
@@ -437,12 +465,10 @@ def compute_stage1_slicing_metrics(
                 continue
             max_iou_at_thr = float(ious_thr[:, j].max()) if len(pb) > 0 else 0.0
             max_iou_any = float(ious_all[:, j].max()) if len(pb_all) > 0 else 0.0
-            if max_iou_at_thr >= 0.25:
-                fn_poor_loc += 1
-            elif max_iou_any >= iou_thr:
-                fn_low_score += 1
-            else:
-                fn_complete_miss += 1
+            reason = classify_stage1_missed_box(max_iou_at_thr, max_iou_any, iou_thr)
+            fn_taxonomy[reason] += 1
+            if raw_classes_per_image is not None and int(raw_cls[j]) in fn_by_class:
+                fn_by_class[int(raw_cls[j])][reason] += 1
 
     num_pred_thr = tp_total + fp_total
     fn_total = num_gt_total - tp_total
@@ -480,11 +506,8 @@ def compute_stage1_slicing_metrics(
         "matched_crowded_gt": matched_crowded_gt,
         "num_sparse_gt": num_sparse_gt,
         "matched_sparse_gt": matched_sparse_gt,
-        "fn_taxonomy": {
-            "poor_loc_025_050": fn_poor_loc,
-            "low_score_below_thr": fn_low_score,
-            "complete_miss_under_025": fn_complete_miss,
-        },
+        "fn_taxonomy": fn_taxonomy,
+        "fn_taxonomy_by_behavior_class": fn_by_class if raw_classes_per_image is not None else None,
         "fp_taxonomy": {
             "duplicate_cluster_near_gt": fp_duplicate_cluster,
             "background_noise": fp_background_noise,

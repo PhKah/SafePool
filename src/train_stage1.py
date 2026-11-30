@@ -47,11 +47,13 @@ from src.models.stage1_baseline import (
     decode_stage1_outputs,
 )
 from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
+from src.models.stage1_iou_loss import Stage1IoUAwareLoss
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_small_box_recall,
     measure_model_size_mb,
     profile_edge_model,
+    sample_stage1_latency_inputs,
     targets_yolo_to_xyxy,
 )
 
@@ -116,6 +118,7 @@ def evaluate_stage1(
     nms_iou_thr: float = 0.5,
     top_k: int = 100,
     max_batches: Optional[int] = None,
+    center_scale: float = 1.0,
 ) -> Dict[str, float | int | None]:
     """
     Đánh giá Stage 1 trên tập `valid` / `test`:
@@ -133,7 +136,7 @@ def evaluate_stage1(
         if max_batches is not None and step >= max_batches:
             break
         images_dev = move_to_device(images, device)
-        targets_dev = move_to_device(targets, device)
+        targets_dev = targets if isinstance(criterion, Stage1IoUAwareLoss) else move_to_device(targets, device)
 
         preds = model(images_dev)
         bs = images_dev.size(0)
@@ -149,6 +152,7 @@ def evaluate_stage1(
             nms_iou_thr=nms_iou_thr,
             top_k=top_k,
             nms_type=nms_type,
+            center_scale=center_scale,
         )
         gt_batch = targets_yolo_to_xyxy(targets)
         all_preds.extend(decoded)
@@ -226,8 +230,14 @@ def _build_stage1_loader(
     )
 
 
-def build_stage1_model_and_loss(arch: str = "d1") -> tuple[nn.Module, nn.Module]:
+def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -> tuple[nn.Module, nn.Module]:
     """Khởi tạo kiến trúc Stage 1 (`d1` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    if loss_type == "iou_aware":
+        if arch != "d1":
+            raise ValueError("Loss iou_aware chỉ hỗ trợ D1 một head.")
+        return Stage1BaselineD1(), Stage1IoUAwareLoss()
+    if loss_type != "baseline":
+        raise ValueError(f"loss_type không hợp lệ: {loss_type}")
     if arch == "d1":
         return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d2_fpn":
@@ -253,6 +263,7 @@ def run_stage1_training(
     checkpoint_path: Path = Path("checkpoints/stage1_d1_best.pt"),
     summary_path: Optional[Path] = Path("checkpoints/stage1_d1_summary.json"),
     max_batches: Optional[int] = None,
+    loss_type: str = "baseline",
 ) -> Dict[str, object]:
     """Chạy huấn luyện Stage 1 (`S1-01` hoặc các vòng `EXP-SLOT`) + đo Edge AI + so sánh NMS vs Soft-NMS."""
     set_seed(seed)
@@ -278,7 +289,9 @@ def run_stage1_training(
         augment_mode="none",
     )
 
-    model, criterion = build_stage1_model_and_loss(arch=arch)
+    model, criterion = build_stage1_model_and_loss(arch=arch, loss_type=loss_type)
+    iou_aware = isinstance(criterion, Stage1IoUAwareLoss)
+    center_scale = criterion.center_scale if iou_aware else 1.0
     model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -291,14 +304,16 @@ def run_stage1_training(
         model,
         input_shape=(1, 3, 416, 416),
         device=device,
-        postprocess_fn=lambda out: decode_stage1_outputs(out, score_thr=0.25, nms_type="nms"),
+        postprocess_fn=lambda out: decode_stage1_outputs(
+            out, score_thr=0.25, nms_type="nms", center_scale=center_scale,
+        ),
         warmup=10 if max_batches is None else 3,
         runs=40 if max_batches is None else 5,
         budget=STAGE1_BUDGET,
     )
 
     print("=" * 88)
-    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
+    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | loss={loss_type} | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
     print(
         f"  Edge Profile: Params={edge_info['total_params']:,} ({edge_info['params_m']}M) | "
         f"FLOPs={edge_info['gflops']} GFLOPs | Size={edge_info['size_mb']} MB | "
@@ -325,6 +340,7 @@ def run_stage1_training(
             device=device,
             grad_clip=grad_clip,
             max_batches=max_batches,
+            targets_on_cpu=iou_aware,
         )
         scheduler.step()
 
@@ -335,6 +351,7 @@ def run_stage1_training(
             device=device,
             nms_type="nms",
             max_batches=max_batches,
+            center_scale=center_scale,
         )
 
         # Trọng số tiêu chí tổng hợp: ưu tiên mAP@50, dùng Person Recall làm tie-breaker khi mAP@50 = 0 ở epoch đầu
@@ -351,6 +368,8 @@ def run_stage1_training(
                         "run_id": run_id,
                         "arch": arch,
                         "augment": augment,
+                        "loss_type": loss_type,
+                        "center_scale": center_scale,
                         "epochs": epochs,
                         "batch_size": batch_size,
                         "lr": lr,
@@ -397,6 +416,19 @@ def run_stage1_training(
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
     best_epoch = int(ckpt["epoch"])
+    if iou_aware:
+        edge_info = profile_edge_model(
+            model,
+            device=device,
+            postprocess_fn=lambda out: decode_stage1_outputs(
+                out, score_thr=0.25, nms_type="nms", center_scale=center_scale,
+            ),
+            warmup=10 if max_batches is None else 3,
+            runs=40 if max_batches is None else 5,
+            sample_inputs=sample_stage1_latency_inputs(
+                valid_loader.dataset, sample_count=16 if max_batches is None else 2,
+            ),
+        )
 
     best_nms = evaluate_stage1(
         model=model,
@@ -405,6 +437,7 @@ def run_stage1_training(
         device=device,
         nms_type="nms",
         max_batches=max_batches,
+        center_scale=center_scale,
     )
     best_soft_nms = evaluate_stage1(
         model=model,
@@ -413,6 +446,7 @@ def run_stage1_training(
         device=device,
         nms_type="soft_nms",
         max_batches=max_batches,
+        center_scale=center_scale,
     )
 
     # Cập nhật dung lượng file weights thuần (model_state_dict) chuẩn xác
@@ -439,6 +473,8 @@ def run_stage1_training(
         "run_id": run_id,
         "arch": arch,
         "augment": augment,
+        "loss_type": loss_type,
+        "center_scale": center_scale,
         "device": str(device),
         "best_epoch": best_epoch,
         "epochs_ran": len(history),
@@ -461,6 +497,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn"], default="d1")
+    parser.add_argument("--loss-type", choices=["baseline", "iou_aware"], default="baseline")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -481,6 +518,7 @@ def main() -> None:
     run_stage1_training(
         manifest_path=args.manifest,
         arch=args.arch,
+        loss_type=args.loss_type,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,

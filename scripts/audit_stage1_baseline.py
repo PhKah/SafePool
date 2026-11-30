@@ -46,6 +46,8 @@ from src.utils.edge_profiler import (
     compute_stage1_slicing_metrics,
     measure_model_size_mb,
     profile_edge_model,
+    classify_stage1_missed_box,
+    sample_stage1_latency_inputs,
     targets_yolo_to_xyxy,
 )
 
@@ -125,12 +127,7 @@ def collect_worst_error_samples(
             w_px = float((gt[j, 2] - gt[j, 0]) * 416.0)
             h_px = float((gt[j, 3] - gt[j, 1]) * 416.0)
 
-            if max_iou_thr >= 0.25:
-                reason = "poor_loc (0.25<=IoU<0.5)"
-            elif max_iou_any >= 0.50:
-                reason = "low_score (<0.25)"
-            else:
-                reason = "complete_miss (IoU<0.25)"
+            reason = classify_stage1_missed_box(max_iou_thr, max_iou_any)
 
             cand_fn = {
                 "valid_idx": img_idx,
@@ -266,6 +263,23 @@ def render_error_grid(
     plt.close(fig)
 
 
+def measure_at_roi_target(preds, targets, raw_classes, roi_target):
+    """Chọn ngưỡng gần ngân sách ROI/ảnh nhất, giữ nguyên kết quả NMS."""
+    all_scores = np.concatenate([np.asarray(p["scores"], dtype=np.float64) for p in preds]) if preds else np.empty(0)
+    if all_scores.size:
+        scores, counts = np.unique(all_scores, return_counts=True)
+        thresholds = np.r_[np.nextafter(scores[-1], np.inf), scores[::-1]]
+        roi_counts = np.r_[0, counts[::-1].cumsum()]
+        index = int(np.abs(roi_counts / len(preds) - roi_target).argmin())
+        threshold = float(thresholds[index])
+    else:
+        threshold = 1.0
+    metrics = compute_stage1_slicing_metrics(
+        preds, targets, raw_classes_per_image=raw_classes, score_thr=threshold,
+    )
+    return {"target_roi_per_image": roi_target, "score_thr": threshold, **metrics}
+
+
 def run_stage1_audit(
     checkpoint_path: Path = Path("checkpoints/stage1_d1_best.pt"),
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
@@ -275,12 +289,17 @@ def run_stage1_audit(
     score_thr: float = 0.25,
     seed: int = 42,
     device_pref: str = "auto",
+    roi_target: float | None = None,
+    max_batches: int | None = None,
 ) -> Dict[str, object]:
     set_seed(seed)
     device = get_device(device_pref)
 
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    resolved_arch = ckpt.get("config", {}).get("arch", "d1") if arch == "auto" else arch
+    config = ckpt.get("config", {})
+    resolved_arch = config.get("arch", "d1") if arch == "auto" else arch
+    loss_type = config.get("loss_type", "baseline")
+    center_scale = float(config.get("center_scale", 2.0 if loss_type == "iou_aware" else 1.0))
     if resolved_arch == "d1":
         model: torch.nn.Module = Stage1BaselineD1().to(device)
     elif resolved_arch == "d2_fpn":
@@ -291,6 +310,10 @@ def run_stage1_audit(
     model.eval()
 
     valid_ds = Stage1Dataset(manifest_path=manifest_path, split="valid")
+    if max_batches is not None:
+        if max_batches < 1:
+            raise ValueError("max_batches phải lớn hơn 0")
+        valid_ds.entries = valid_ds.entries[:32 * max_batches]
     raw_classes = load_raw_behavior_classes_for_manifest(valid_ds)
     loader = DataLoader(valid_ds, batch_size=32, shuffle=False, num_workers=0, collate_fn=stage1_collate_fn)
 
@@ -301,10 +324,12 @@ def run_stage1_audit(
         for imgs, tgts in loader:
             preds_raw = model(move_to_device(imgs, device))
             preds_nms.extend(
-                decode_stage1_outputs(preds_raw, score_thr=0.05, nms_iou_thr=0.5, top_k=100, max_detections=30, nms_type="nms")
+                decode_stage1_outputs(preds_raw, score_thr=0.05, nms_iou_thr=0.5, top_k=100,
+                                      max_detections=30, nms_type="nms", center_scale=center_scale)
             )
             preds_soft.extend(
-                decode_stage1_outputs(preds_raw, score_thr=0.05, soft_nms_sigma=0.5, top_k=100, max_detections=30, nms_type="soft_nms")
+                decode_stage1_outputs(preds_raw, score_thr=0.05, soft_nms_sigma=0.5, top_k=100,
+                                      max_detections=30, nms_type="soft_nms", center_scale=center_scale)
             )
             gt_xyxy_list.extend(targets_yolo_to_xyxy(tgts))
 
@@ -318,10 +343,13 @@ def run_stage1_audit(
         model,
         input_shape=(1, 3, 416, 416),
         device=device,
-        postprocess_fn=lambda out: decode_stage1_outputs(out, score_thr=score_thr, nms_type="nms"),
+        postprocess_fn=lambda out: decode_stage1_outputs(
+            out, score_thr=score_thr, nms_type="nms", center_scale=center_scale,
+        ),
         warmup=10,
         runs=40,
         budget=STAGE1_BUDGET,
+        sample_inputs=sample_stage1_latency_inputs(valid_ds),
     )
     edge_prof["size_mb"] = round(measure_model_size_mb(model), 4)
 
@@ -338,6 +366,9 @@ def run_stage1_audit(
     report = {
         "run_id": run_id,
         "arch": resolved_arch,
+        "loss_type": loss_type,
+        "center_scale": center_scale,
+        "limited_run": max_batches is not None,
         "split": "valid (clean Group Split — 0% test touched)",
         "seed": seed,
         "best_epoch": int(ckpt["epoch"]),
@@ -355,10 +386,15 @@ def run_stage1_audit(
         "worst_15_drowning_fn": worst_fn,
         "worst_15_background_fp": worst_fp,
         "artifacts": {
-            "fn_grid": str(fn_grid_path),
-            "fp_grid": str(fp_grid_path),
+            "fn_grid": str(fn_grid_path) if worst_fn else None,
+            "fp_grid": str(fp_grid_path) if worst_fp else None,
         },
     }
+    if roi_target is not None:
+        report["matched_roi_budget"] = {
+            name: measure_at_roi_target(preds, gt_xyxy_list, raw_classes, roi_target)
+            for name, preds in (("standard_nms", preds_nms), ("gaussian_soft_nms", preds_soft))
+        }
 
     report_path = out_dir / f"{run_id.lower().replace('-', '_')}_audit_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -384,7 +420,8 @@ def run_stage1_audit(
         rec_c = beh["matched"][cid] / max(1, beh["support"][cid]) * 100.0
         print(f"     - Class {cid} ({CLASS_NAMES[cid]:<19}): Recall = {rec_c:6.2f}% ({beh['matched'][cid]}/{beh['support'][cid]})")
     print(f"  4. GIẢI PHẪU LỖI FN ({slicing_nms['fn']} ca) & FP ({slicing_nms['fp']} hộp thừa):")
-    print(f"     - FN: Poor-Loc (0.25<=IoU<0.5) = {fn_tax['poor_loc_025_050']} ({fn_tax['poor_loc_025_050']/max(1,slicing_nms['fn'])*100:.1f}%) | Low-Score = {fn_tax['low_score_below_thr']} ({fn_tax['low_score_below_thr']/max(1,slicing_nms['fn'])*100:.1f}%) | Complete-Miss = {fn_tax['complete_miss_under_025']} ({fn_tax['complete_miss_under_025']/max(1,slicing_nms['fn'])*100:.1f}%)")
+    print(f"     - FN: Poor-Loc={fn_tax['poor_loc_025_050']} | Low-Score={fn_tax['low_score_below_thr']} "
+          f"| Complete-Miss={fn_tax['complete_miss_under_025']} | Match-Conflict={fn_tax['match_conflict_at_iou_thr']}")
     print(f"     - FP: Duplicate quanh GT (IoU>=0.1) = {fp_tax['duplicate_cluster_near_gt']} ({fp_tax['duplicate_cluster_near_gt']/max(1,slicing_nms['fp'])*100:.1f}%) | Nhiễu nền thuần túy (IoU<0.1) = {fp_tax['background_noise']} ({fp_tax['background_noise']/max(1,slicing_nms['fp'])*100:.1f}%)")
     print(f"  5. CỔNG NGÂN SÁCH EDGE AI (HARD EDGE GATE): Within Budget = {edge_prof['within_budget']}")
     print(f"     - Params={edge_prof['params_m']}M (<=2.2M) | FLOPs={edge_prof['gflops']}G (<=4.5G) | Size={edge_prof['size_mb']}MB (<=9.0MB) | Latency={edge_prof['latency_mean_ms']}ms ({edge_prof['fps']} FPS, <=18ms)")
@@ -404,7 +441,11 @@ def main() -> None:
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--roi-target", type=float, help="Số ROI/ảnh mục tiêu khi so các checkpoint")
+    parser.add_argument("--max-batches", type=int, help="Giới hạn số batch valid khi smoke test")
     args = parser.parse_args()
+    if args.roi_target is not None and not (0 <= args.roi_target <= 30):
+        parser.error("--roi-target phải nằm trong [0, 30]")
 
     run_stage1_audit(
         checkpoint_path=args.checkpoint,
@@ -415,6 +456,8 @@ def main() -> None:
         score_thr=args.score_thr,
         seed=args.seed,
         device_pref=args.device,
+        roi_target=args.roi_target,
+        max_batches=args.max_batches,
     )
 
 
