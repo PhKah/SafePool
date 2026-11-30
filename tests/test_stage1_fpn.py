@@ -119,7 +119,8 @@ def test_train_stage1_d2_fpn_smoke(tmp_path):
     )
     assert ckpt_p.is_file()
     assert summary["arch"] == "d2_fpn"
-    assert summary["edge_profile"]["within_budget"] is True
+    # Không gắn kết quả smoke với tốc độ của máy chạy pytest.
+    assert summary["edge_profile"]["latency_mean_ms"] > 0
 
 
 if __name__ == "__main__":

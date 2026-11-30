@@ -68,6 +68,7 @@ def train_one_epoch(
     device: torch.device,
     grad_clip: Optional[float] = None,
     max_batches: Optional[int] = None,
+    targets_on_cpu: bool = False,
 ) -> dict:
     """Train 1 epoch. Trả {'loss': trung bình theo mẫu, 'num_samples': int}. Ném FloatingPointError nếu loss NaN/Inf."""
     model.train()
@@ -75,7 +76,9 @@ def train_one_epoch(
     for step, (inputs, targets) in enumerate(loader):
         if max_batches is not None and step >= max_batches:
             break
-        inputs, targets = move_to_device(inputs, device), move_to_device(targets, device)
+        inputs = move_to_device(inputs, device)
+        if not targets_on_cpu:
+            targets = move_to_device(targets, device)
         optimizer.zero_grad(set_to_none=True)
         loss = criterion(model(inputs), targets)
         loss_value = loss.item()  # float Python -> không giữ đồ thị autograd (tránh rò rỉ VRAM)

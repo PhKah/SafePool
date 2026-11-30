@@ -322,7 +322,16 @@ def soft_nms_xyxy(
     return out_boxes[order], out_scores[order]
 
 
-def _decode_single_grid(preds: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def decode_center_offsets(probabilities: torch.Tensor, center_scale: float = 1.0) -> torch.Tensor:
+    """Ánh xạ sigmoid sang offset tâm theo đơn vị ô lưới."""
+    if center_scale == 1.0:
+        return probabilities
+    return center_scale * probabilities - (center_scale - 1.0) / 2.0
+
+
+def _decode_single_grid(
+    preds: torch.Tensor, center_scale: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Giải mã vector hóa 1 tensor lưới `[B, 5, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
     bs, _, grid_h, grid_w = preds.shape
     device = preds.device
@@ -336,8 +345,9 @@ def _decode_single_grid(preds: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor
         torch.arange(grid_w, device=device, dtype=dtype),
         indexing="ij",
     )
-    cx = (gx.unsqueeze(0) + box_sig[:, 0]) / grid_w
-    cy = (gy.unsqueeze(0) + box_sig[:, 1]) / grid_h
+    center = decode_center_offsets(box_sig[:, :2], center_scale)
+    cx = (gx.unsqueeze(0) + center[:, 0]) / grid_w
+    cy = (gy.unsqueeze(0) + center[:, 1]) / grid_h
     bw = box_sig[:, 2]
     bh = box_sig[:, 3]
 
@@ -360,6 +370,7 @@ def decode_stage1_outputs(
     max_detections: int = 30,
     nms_type: str = "nms",
     soft_nms_sigma: float = 0.5,
+    center_scale: float = 1.0,
 ) -> List[Dict[str, np.ndarray]]:
     """
     Giải mã 100% vector hóa cho cả mô hình 1-Head (`Tensor [B, 5, H, W]`) lẫn đa-Head FPN
@@ -376,12 +387,12 @@ def decode_stage1_outputs(
     if isinstance(preds, (tuple, list)):
         if len(preds) == 0:
             raise ValueError("Danh sách tensor đầu ra rỗng")
-        decoded_scales = [_decode_single_grid(p) for p in preds]
+        decoded_scales = [_decode_single_grid(p, center_scale) for p in preds]
         boxes_flat = torch.cat([b for b, _ in decoded_scales], dim=1)
         scores_flat = torch.cat([s for _, s in decoded_scales], dim=1)
         bs = boxes_flat.shape[0]
     else:
-        boxes_flat, scores_flat = _decode_single_grid(preds)
+        boxes_flat, scores_flat = _decode_single_grid(preds, center_scale)
         bs = boxes_flat.shape[0]
 
     # 2. Batched Top-K ngay trên GPU/MPS (1 phép toán SIMD cho cả batch, chỉ truyền <= B*top_k phần tử về CPU)
