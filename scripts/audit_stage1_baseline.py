@@ -40,6 +40,7 @@ from src.datasets.stage1_dataset import DEFAULT_MANIFEST_PATH, Stage1Dataset, st
 from src.engine.trainer import get_device, move_to_device, set_seed
 from src.metrics import CLASS_NAMES, box_iou_xyxy, detection_metrics
 from src.models.stage1_baseline import Stage1BaselineD1, decode_stage1_outputs
+from src.models.stage1_decoupled import Stage1DecoupledD3
 from src.models.stage1_fpn import Stage1FPND2
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
@@ -302,6 +303,8 @@ def run_stage1_audit(
     center_scale = float(config.get("center_scale", 2.0 if loss_type == "iou_aware" else 1.0))
     if resolved_arch == "d1":
         model: torch.nn.Module = Stage1BaselineD1().to(device)
+    elif resolved_arch == "d3_decoupled":
+        model = Stage1DecoupledD3().to(device)
     elif resolved_arch == "d2_fpn":
         model = Stage1FPND2().to(device)
     else:
@@ -437,7 +440,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/audit_s1_01"))
     parser.add_argument("--run-id", type=str, default="S1-01")
-    parser.add_argument("--arch", type=str, choices=["auto", "d1", "d2_fpn"], default="auto")
+    parser.add_argument("--arch", type=str, choices=["auto", "d1", "d2_fpn", "d3_decoupled"], default="auto")
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
