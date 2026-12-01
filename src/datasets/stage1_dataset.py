@@ -11,6 +11,7 @@ import random
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional, Tuple
 
+import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
@@ -101,13 +102,15 @@ class Stage1Dataset(Dataset):
             raise FileNotFoundError(f"Khong tim thay nhan: {label_path}")
 
         with Image.open(image_path) as source_image:
-            image = source_image.convert("RGB").resize(self.image_size)
+            image = source_image.convert("RGB")
+            if image.size != self.image_size:
+                image = image.resize(self.image_size)
 
         if self.transform is not None:
             image = self.transform(image)
         else:
             image = torch.from_numpy(
-                __import__("numpy").asarray(image, dtype="float32").copy()
+                np.asarray(image, dtype=np.float32).copy()
             ).permute(2, 0, 1).div(255.0)
 
         target = self._load_target(label_path)
