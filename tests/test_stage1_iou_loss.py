@@ -109,9 +109,13 @@ def test_s1_04_train_and_audit_smoke(tmp_path):
         manifest_path=manifest, run_id="S1-04", arch="d1", loss_type="iou_aware",
         augment="pool", epochs=1, batch_size=2, num_workers=0, device_pref="cpu",
         checkpoint_path=checkpoint, summary_path=tmp_path / "summary.json", max_batches=1,
+        loss_check_interval=32, skip_val_loss=True,
     )
     assert summary["edge_profile"]["latency_input"] == "valid_images"
     assert summary["center_scale"] == 2.0
+    assert summary["history"][0]["val_loss"] is None
+    assert summary["history"][0]["train_images_per_sec"] > 0
+    assert summary["valid_nms"]["loss"] is None
     params = torch.load(checkpoint, map_location="cpu", weights_only=True)
     assert params["config"]["loss_type"] == "iou_aware"
     out = tmp_path / "audit"

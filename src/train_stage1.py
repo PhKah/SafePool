@@ -54,6 +54,7 @@ from src.utils.edge_profiler import (
     measure_model_size_mb,
     profile_edge_model,
     sample_stage1_latency_inputs,
+    synchronize_device,
     targets_yolo_to_xyxy,
 )
 
@@ -245,6 +246,25 @@ def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -
     raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1' hoặc 'd2_fpn'.")
 
 
+def _training_amp_dtype(device: torch.device, precision: str) -> Optional[torch.dtype]:
+    if precision == "fp32":
+        return None
+    if precision not in {"bf16", "fp16"} or device.type not in {"mps", "cuda"}:
+        raise ValueError(f"Precision {precision!r} không hỗ trợ trên {device}; dùng fp32 hoặc chọn GPU phù hợp.")
+    if device.type == "mps":
+        if precision == "fp16":
+            raise ValueError("MPS hiện hỗ trợ fp32 và bf16 trong SafePool.")
+        if not torch.backends.mps.is_macos_or_newer(14, 0):
+            raise ValueError("MPS BF16 yêu cầu macOS 14 trở lên; dùng --precision fp32.")
+    elif precision == "bf16":
+        with torch.cuda.device(device):
+            if not torch.cuda.is_bf16_supported():
+                raise ValueError(f"{device} không hỗ trợ BF16; thử --precision fp16.")
+    if not torch.amp.autocast_mode.is_autocast_available(device.type):
+        raise ValueError(f"PyTorch hiện tại không hỗ trợ autocast trên {device}; dùng --precision fp32.")
+    return torch.bfloat16 if precision == "bf16" else torch.float16
+
+
 def run_stage1_training(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     arch: str = "d1",
@@ -264,10 +284,17 @@ def run_stage1_training(
     summary_path: Optional[Path] = Path("checkpoints/stage1_d1_summary.json"),
     max_batches: Optional[int] = None,
     loss_type: str = "baseline",
+    precision: str = "fp32",
+    loss_check_interval: int = 1,
+    skip_val_loss: bool = False,
 ) -> Dict[str, object]:
     """Chạy huấn luyện Stage 1 (`S1-01` hoặc các vòng `EXP-SLOT`) + đo Edge AI + so sánh NMS vs Soft-NMS."""
     set_seed(seed)
     device = get_device(device_pref)
+    amp_dtype = _training_amp_dtype(device, precision)
+    scaler = torch.amp.GradScaler("cuda") if amp_dtype == torch.float16 else None
+    if loss_check_interval < 1:
+        raise ValueError("loss_check_interval phải >= 1")
     workers = _default_num_workers() if num_workers is None else num_workers
 
     train_loader = _build_stage1_loader(
@@ -290,6 +317,7 @@ def run_stage1_training(
     )
 
     model, criterion = build_stage1_model_and_loss(arch=arch, loss_type=loss_type)
+    val_criterion = None if skip_val_loss else criterion
     iou_aware = isinstance(criterion, Stage1IoUAwareLoss)
     center_scale = criterion.center_scale if iou_aware else 1.0
     model = model.to(device)
@@ -313,7 +341,7 @@ def run_stage1_training(
     )
 
     print("=" * 88)
-    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | loss={loss_type} | augment={augment} | device={device} | bs={batch_size} | epochs={epochs} | workers={workers}")
+    print(f"[{run_id}] TRAIN STAGE 1 | arch={arch} | loss={loss_type} | augment={augment} | device={device} | precision={precision} | bs={batch_size} | epochs={epochs} | workers={workers}")
     print(
         f"  Edge Profile: Params={edge_info['total_params']:,} ({edge_info['params_m']}M) | "
         f"FLOPs={edge_info['gflops']} GFLOPs | Size={edge_info['size_mb']} MB | "
@@ -329,6 +357,7 @@ def run_stage1_training(
     t_start = time.perf_counter()
 
     for epoch in range(1, epochs + 1):
+        synchronize_device(device)
         ep_t0 = time.perf_counter()
         cur_lr = float(optimizer.param_groups[0]["lr"])
 
@@ -341,18 +370,26 @@ def run_stage1_training(
             grad_clip=grad_clip,
             max_batches=max_batches,
             targets_on_cpu=iou_aware,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+            loss_check_interval=loss_check_interval,
         )
+        synchronize_device(device)
+        train_sec = time.perf_counter() - ep_t0
         scheduler.step()
 
+        val_t0 = time.perf_counter()
         val_out = evaluate_stage1(
             model=model,
             loader=valid_loader,
-            criterion=criterion,
+            criterion=val_criterion,
             device=device,
             nms_type="nms",
             max_batches=max_batches,
             center_scale=center_scale,
         )
+        synchronize_device(device)
+        val_sec = time.perf_counter() - val_t0
 
         # Trọng số tiêu chí tổng hợp: ưu tiên mAP@50, dùng Person Recall làm tie-breaker khi mAP@50 = 0 ở epoch đầu
         score_key = float(val_out["map50"]) + 1e-3 * float(val_out["person_recall"])
@@ -372,6 +409,11 @@ def run_stage1_training(
                         "center_scale": center_scale,
                         "epochs": epochs,
                         "batch_size": batch_size,
+                        "device": str(device),
+                        "precision": precision,
+                        "num_workers": workers,
+                        "loss_check_interval": loss_check_interval,
+                        "skip_val_loss": skip_val_loss,
                         "lr": lr,
                         "weight_decay": weight_decay,
                         "grad_clip": grad_clip,
@@ -394,14 +436,18 @@ def run_stage1_training(
             "small_box_recall": round(float(val_out["small_box_recall"]), 4),
             "regular_box_recall": round(float(val_out["regular_box_recall"]), 4),
             "sec": round(ep_sec, 2),
+            "train_sec": round(train_sec, 3),
+            "val_sec": round(val_sec, 3),
+            "train_images_per_sec": round(train_out["num_samples"] / train_sec, 2),
             "is_best": is_best,
         }
         history.append(row)
 
         mark = "*BEST*" if is_best else f"wait {stopper.bad_epochs}/{patience}"
+        val_loss_text = f"{val_out['loss']:.4f}" if val_out["loss"] is not None else "-"
         print(
-            f"Epoch {epoch:02d}/{epochs:02d} ({ep_sec:5.1f}s) | lr={cur_lr:.5f} | "
-            f"tr_loss={train_out['loss']:.4f} | val_loss={val_out['loss']:.4f} | "
+            f"Epoch {epoch:02d}/{epochs:02d} ({ep_sec:5.1f}s, train={train_sec:.1f}s, val={val_sec:.1f}s) | lr={cur_lr:.5f} | "
+            f"tr_loss={train_out['loss']:.4f} | val_loss={val_loss_text} | "
             f"Recall={val_out['person_recall']*100:5.2f}% | mAP@50={val_out['map50']*100:5.2f}% | "
             f"SmallRec={val_out['small_box_recall']*100:5.2f}% | {mark}"
         )
@@ -433,7 +479,7 @@ def run_stage1_training(
     best_nms = evaluate_stage1(
         model=model,
         loader=valid_loader,
-        criterion=criterion,
+        criterion=val_criterion,
         device=device,
         nms_type="nms",
         max_batches=max_batches,
@@ -442,7 +488,7 @@ def run_stage1_training(
     best_soft_nms = evaluate_stage1(
         model=model,
         loader=valid_loader,
-        criterion=criterion,
+        criterion=val_criterion,
         device=device,
         nms_type="soft_nms",
         max_batches=max_batches,
@@ -476,6 +522,11 @@ def run_stage1_training(
         "loss_type": loss_type,
         "center_scale": center_scale,
         "device": str(device),
+        "precision": precision,
+        "batch_size": batch_size,
+        "num_workers": workers,
+        "loss_check_interval": loss_check_interval,
+        "skip_val_loss": skip_val_loss,
         "best_epoch": best_epoch,
         "epochs_ran": len(history),
         "total_minutes": round(total_min, 2),
@@ -510,6 +561,11 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32",
+                        help="Training precision: bf16 cho MPS/CUDA, fp16 cho CUDA")
+    parser.add_argument("--loss-check-interval", type=int, default=1,
+                        help="Số batch giữa các lần kiểm tra loss; >1 có thể phát hiện NaN/Inf muộn")
+    parser.add_argument("--skip-val-loss", action="store_true", help="Bỏ validation loss, vẫn tính metric detection")
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/stage1_d1_best.pt"))
     parser.add_argument("--summary", type=Path, default=Path("checkpoints/stage1_d1_summary.json"))
     parser.add_argument("--max-batches", type=int, default=None, help="Giới hạn số batch/epoch khi test nhanh")
@@ -534,6 +590,9 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
         summary_path=args.summary,
         max_batches=args.max_batches,
+        precision=args.precision,
+        loss_check_interval=args.loss_check_interval,
+        skip_val_loss=args.skip_val_loss,
     )
 
 

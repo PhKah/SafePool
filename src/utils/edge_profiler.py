@@ -124,9 +124,9 @@ def measure_model_size_mb(
     return float(buf.tell() / (1024.0 * 1024.0))
 
 
-def _sync_device(device: torch.device) -> None:
+def synchronize_device(device: torch.device) -> None:
     if device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
     elif device.type == "mps" and hasattr(torch, "mps"):
         torch.mps.synchronize()
 
@@ -166,15 +166,15 @@ def benchmark_latency_fps(
                 out = model(inputs[index % len(inputs)])
                 if postprocess_fn is not None:
                     postprocess_fn(out)
-            _sync_device(device)
+            synchronize_device(device)
 
             for index in range(runs):
-                _sync_device(device)
+                synchronize_device(device)
                 t0 = time.perf_counter()
                 out = model(inputs[index % len(inputs)])
                 if postprocess_fn is not None:
                     postprocess_fn(out)
-                _sync_device(device)
+                synchronize_device(device)
                 timings_ms.append((time.perf_counter() - t0) * 1000.0)
     finally:
         model.train(was_training)
