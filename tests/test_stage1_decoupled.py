@@ -8,10 +8,58 @@ import torch
 
 from scripts.audit_stage1_baseline import run_stage1_audit
 from scripts.diagnose_stage1_errors import run_stage1_mechanism_diagnosis
-from src.models.stage1_decoupled import Stage1DecoupledD3
+from src.models.stage1_decoupled import Stage1DecoupledD3, build_stage1_d3
 from src.models.stage1_iou_loss import Stage1IoUAwareLoss
 from src.train_stage1 import build_stage1_model_and_loss, run_stage1_training
 from src.utils.edge_profiler import STAGE1_BUDGET, compute_flops, count_parameters, measure_model_size_mb
+
+
+def test_d3_multiscale_skip_variants_share_head_and_initialization() -> None:
+    torch.manual_seed(42)
+    base = build_stage1_d3("d3_multiscale").eval()
+    torch.manual_seed(42)
+    no_skip = build_stage1_d3("d3_multiscale_no_skip").eval()
+    torch.manual_seed(42)
+    gated = build_stage1_d3("d3_multiscale_gated").eval()
+    assert sum(param.numel() for param in base.parameters()) == 1_407_877
+    assert base.state_dict().keys() == no_skip.state_dict().keys()
+    for name, value in base.state_dict().items():
+        torch.testing.assert_close(no_skip.state_dict()[name], value)
+        torch.testing.assert_close(gated.state_dict()[name], value)
+
+    c3 = torch.randn(1, 128, 8, 8)
+    c4 = torch.randn(1, 160, 4, 4)
+    with torch.no_grad():
+        original_features = base._fuse(c3, c4)
+        torch.testing.assert_close(gated._fuse(c3, c4), original_features)
+        no_skip_features = no_skip._fuse(c3, c4)
+        torch.testing.assert_close(no_skip_features[:, :112], original_features[:, :112])
+        assert torch.count_nonzero(no_skip_features[:, 112:]) == 0
+
+
+def test_box_rescorer_trains_only_correction_and_preserves_boxes() -> None:
+    base = build_stage1_d3("d3_multiscale").eval()
+    model = build_stage1_d3("d3_box_rescore").train()
+    missing, unexpected = model.load_state_dict(base.state_dict(), strict=False)
+    trainable = {name for name, param in model.named_parameters() if param.requires_grad}
+    assert set(missing) == trainable
+    assert not unexpected
+    assert model.rescorer.training and not model.stage_c4.training
+
+    image = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        baseline = base(image)
+    initial = model(image)
+    torch.testing.assert_close(initial, baseline)
+
+    optimizer = torch.optim.SGD(model.rescorer.parameters(), lr=0.1)
+    initial[:, :1].mean().backward()
+    optimizer.step()
+    after = model(image)
+    torch.testing.assert_close(after[:, 1:], baseline[:, 1:], atol=0, rtol=0)
+    assert not torch.equal(after[:, :1], baseline[:, :1])
+    for name, value in base.state_dict().items():
+        torch.testing.assert_close(model.state_dict()[name], value, atol=0, rtol=0)
 
 
 def test_stage1_decoupled_d3_shape_priors_and_budget() -> None:

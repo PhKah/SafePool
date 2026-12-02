@@ -26,11 +26,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from scripts.audit_stage1_baseline import load_raw_behavior_classes_for_manifest
 from src.datasets.stage1_dataset import DEFAULT_MANIFEST_PATH, Stage1Dataset, stage1_collate_fn
 from src.engine.trainer import get_device, set_seed
 from src.metrics import box_iou_xyxy
 from src.models.stage1_baseline import Stage1BaselineD1, decode_center_offsets, decode_stage1_outputs
-from src.models.stage1_decoupled import Stage1DecoupledD3
+from src.models.stage1_decoupled import D3_ARCHITECTURES, build_stage1_d3
 from src.utils.edge_profiler import targets_yolo_to_xyxy
 
 
@@ -71,6 +72,7 @@ def run_stage1_mechanism_diagnosis(
     device_pref: str = "auto",
     max_batches: int | None = None,
     out_json: Path | None = None,
+    drowning_only: bool = False,
 ) -> Dict[str, object]:
     set_seed(seed)
     device = get_device(device_pref)
@@ -82,10 +84,10 @@ def run_stage1_mechanism_diagnosis(
 
     if resolved_arch == "d1":
         model: torch.nn.Module = Stage1BaselineD1().to(device)
-    elif resolved_arch == "d3_decoupled":
-        model = Stage1DecoupledD3().to(device)
+    elif resolved_arch in D3_ARCHITECTURES:
+        model = build_stage1_d3(resolved_arch).to(device)
     else:
-        raise ValueError(f"diagnose_stage1_errors chỉ hỗ trợ kiến trúc 1-Head ('d1', 'd3_decoupled'), nhận: {resolved_arch}")
+        raise ValueError(f"diagnose_stage1_errors chỉ hỗ trợ kiến trúc 1-Head, nhận: {resolved_arch}")
 
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
@@ -93,6 +95,7 @@ def run_stage1_mechanism_diagnosis(
     valid_ds = Stage1Dataset(manifest_path=manifest_path, split="valid")
     if max_batches is not None:
         valid_ds.entries = valid_ds.entries[: 32 * max_batches]
+    behavior_classes = iter(load_raw_behavior_classes_for_manifest(valid_ds)) if drowning_only else None
     loader = DataLoader(valid_ds, batch_size=32, shuffle=False, num_workers=0, collate_fn=stage1_collate_fn)
 
     pos_cell_ious: list[float] = []
@@ -102,6 +105,8 @@ def run_stage1_mechanism_diagnosis(
     n_poor_loc = 0
     killed_by_nms_rank_inversion = 0
     killed_by_topk = 0
+    below_score = 0
+    no_good_raw_box = 0
     border_hit, border_tot = 0, 0
     interior_hit, interior_tot = 0, 0
 
@@ -109,6 +114,7 @@ def run_stage1_mechanism_diagnosis(
         for images, targets in loader:
             raw_out = model(images.to(device))
             grid_boxes, grid_scores = decode_full_grid(raw_out, center_scale=center_scale)
+            top_indices = grid_scores.topk(min(100, grid_scores.shape[1]), dim=1).indices.cpu().numpy()
             decoded = decode_stage1_outputs(
                 raw_out, score_thr=0.05, top_k=100, nms_iou_thr=0.50, nms_type="nms", center_scale=center_scale
             )
@@ -116,6 +122,9 @@ def run_stage1_mechanism_diagnosis(
             for b_i, t_yolo in enumerate(targets):
                 t_xyxy = targets_yolo_to_xyxy([t_yolo])[0]["boxes"]
                 num_gt = len(t_xyxy)
+                classes = next(behavior_classes) if behavior_classes is not None else None
+                if classes is not None and len(classes) != num_gt:
+                    raise ValueError("Số nhãn hành vi gốc không khớp số hộp Stage 1.")
                 if num_gt == 0:
                     continue
 
@@ -140,6 +149,8 @@ def run_stage1_mechanism_diagnosis(
 
                 raw_imat = box_iou_xyxy(gb, t_xyxy)
                 for gi in range(num_gt):
+                    if classes is not None and classes[gi] != 0:
+                        continue
                     _, cx, cy, bw, bh = [float(x) for x in t_yolo[gi]]
                     x1, y1, x2, y2 = [float(x) for x in t_xyxy[gi]]
                     is_border = (x1 <= 0.01) or (y1 <= 0.01) or (x2 >= 0.99) or (y2 >= 0.99)
@@ -160,7 +171,7 @@ def run_stage1_mechanism_diagnosis(
 
                     ious_post = box_iou_xyxy(pb, t_xyxy[gi : gi + 1]).squeeze(1) if len(pb) > 0 else np.zeros(0)
                     max_post = float(ious_post.max()) if len(ious_post) > 0 else 0.0
-                    if max_post < 0.25:
+                    if not 0.25 <= max_post < 0.50:
                         continue
 
                     n_poor_loc += 1
@@ -175,13 +186,16 @@ def run_stage1_mechanism_diagnosis(
                     cf_wh = np.array([[pcx - 0.5 * bw, pcy - 0.5 * bh, pcx + 0.5 * bw, pcy + 0.5 * bh]])
                     poor_loc_fix_wh.append(bool(box_iou_xyxy(cf_wh, t_xyxy[gi : gi + 1])[0, 0] >= 0.50))
 
-                    cand_mask = (gs >= score_thr) & (raw_imat[:, gi] >= 0.50)
-                    if cand_mask.any():
-                        top100_thr = float(np.sort(gs)[-100]) if len(gs) >= 100 else 0.0
-                        if float(gs[cand_mask].max()) < top100_thr:
-                            killed_by_topk += 1
-                        else:
-                            killed_by_nms_rank_inversion += 1
+                    good_iou = raw_imat[:, gi] >= 0.50
+                    good_and_scored = good_iou & (gs >= max(0.05, score_thr))
+                    if not good_iou.any():
+                        no_good_raw_box += 1
+                    elif not good_and_scored.any():
+                        below_score += 1
+                    elif not good_and_scored[top_indices[b_i]].any():
+                        killed_by_topk += 1
+                    else:
+                        killed_by_nms_rank_inversion += 1
 
     pearson_r = float(np.corrcoef(pos_cell_ious, pos_cell_scores)[0, 1]) if len(pos_cell_ious) > 1 else 0.0
     area_arr = np.asarray(poor_loc_area_ratios, dtype=np.float64)
@@ -190,10 +204,13 @@ def run_stage1_mechanism_diagnosis(
     result: Dict[str, object] = {
         "arch": resolved_arch,
         "center_scale": center_scale,
+        "behavior_filter": "drowning" if drowning_only else "all",
         "E1_score_iou_pearson_r": round(pearson_r, 4),
         "E1_poor_loc_count": n_poor_loc,
         "E1_nms_rank_inversion_killed": killed_by_nms_rank_inversion,
         "E1_topk_killed": killed_by_topk,
+        "E1_good_raw_box_below_score": below_score,
+        "E1_no_good_raw_box": no_good_raw_box,
         "E1_median_poor_loc_area_ratio": round(float(np.median(area_arr)), 3) if len(area_arr) else 0.0,
         "E1_pct_oversized_gt_140": round(float((area_arr > 1.40).mean()) * 100.0, 2) if len(area_arr) else 0.0,
         "E1_pct_cured_by_fixing_wh": round(float(np.mean(poor_loc_fix_wh)) * 100.0, 2) if poor_loc_fix_wh else 0.0,
@@ -213,12 +230,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Kiểm định thống kê cơ chế lỗi E1 & E2 trên Stage 1")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", choices=["auto", "d1", "d3_decoupled"], default="auto")
+    parser.add_argument("--arch", choices=("auto", "d1", *D3_ARCHITECTURES), default="auto")
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--drowning-only", action="store_true", help="Chỉ thống kê GT Drowning sau khi ghép toàn bộ GT")
     args = parser.parse_args()
 
     res = run_stage1_mechanism_diagnosis(
@@ -230,6 +248,7 @@ def main() -> None:
         device_pref=args.device,
         max_batches=args.max_batches,
         out_json=args.out_json,
+        drowning_only=args.drowning_only,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 

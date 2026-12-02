@@ -46,7 +46,7 @@ from src.models.stage1_baseline import (
     Stage1BaselineLoss,
     decode_stage1_outputs,
 )
-from src.models.stage1_decoupled import Stage1DecoupledD3
+from src.models.stage1_decoupled import D3_ARCHITECTURES, build_stage1_d3
 from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
 from src.models.stage1_iou_loss import Stage1IoUAwareLoss
 from src.utils.edge_profiler import (
@@ -233,22 +233,24 @@ def _build_stage1_loader(
 
 
 def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -> tuple[nn.Module, nn.Module]:
-    """Khởi tạo kiến trúc Stage 1 (`d1`, `d3_decoupled` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    """Khởi tạo kiến trúc Stage 1 và hàm loss tương ứng."""
     if loss_type == "iou_aware":
         if arch == "d1":
             return Stage1BaselineD1(), Stage1IoUAwareLoss()
-        if arch == "d3_decoupled":
-            return Stage1DecoupledD3(), Stage1IoUAwareLoss()
-        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head (D1 / D3-Decoupled).")
+        if arch in D3_ARCHITECTURES:
+            return build_stage1_d3(arch), Stage1IoUAwareLoss()
+        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head (D1 / D3).")
     if loss_type != "baseline":
         raise ValueError(f"loss_type không hợp lệ: {loss_type}")
     if arch == "d1":
         return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
-    if arch == "d3_decoupled":
-        return Stage1DecoupledD3(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch == "d3_box_rescore":
+        raise ValueError("d3_box_rescore yêu cầu --loss-type iou_aware")
+    if arch in D3_ARCHITECTURES:
+        return build_stage1_d3(arch), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d2_fpn":
         return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
-    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1', 'd2_fpn' hoặc 'd3_decoupled'.")
+    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}")
 
 
 def _training_amp_dtype(device: torch.device, precision: str) -> Optional[torch.dtype]:
@@ -292,11 +294,20 @@ def run_stage1_training(
     precision: str = "fp32",
     loss_check_interval: int = 1,
     skip_val_loss: bool = False,
+    init_checkpoint: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Chạy huấn luyện Stage 1 (`S1-01` hoặc các vòng `EXP-SLOT`) + đo Edge AI + so sánh NMS vs Soft-NMS."""
     set_seed(seed)
     device = get_device(device_pref)
     amp_dtype = _training_amp_dtype(device, precision)
+    if arch == "d3_box_rescore":
+        if init_checkpoint is None or precision != "fp32" or loss_type != "iou_aware":
+            raise ValueError("d3_box_rescore yêu cầu checkpoint S1-06, precision fp32 và loss iou_aware")
+        source_path = init_checkpoint.resolve()
+        if any(path is not None and path.resolve() == source_path for path in (checkpoint_path, summary_path)):
+            raise ValueError("Đường dẫn đầu ra phải khác checkpoint S1-06")
+    elif init_checkpoint is not None:
+        raise ValueError("--init-checkpoint chỉ dùng cho d3_box_rescore")
     scaler = torch.amp.GradScaler("cuda") if amp_dtype == torch.float16 else None
     if loss_check_interval < 1:
         raise ValueError("loss_check_interval phải >= 1")
@@ -322,11 +333,22 @@ def run_stage1_training(
     )
 
     model, criterion = build_stage1_model_and_loss(arch=arch, loss_type=loss_type)
+    if init_checkpoint is not None:
+        source = torch.load(init_checkpoint, map_location="cpu", weights_only=True)
+        config = source.get("config", {})
+        if config.get("arch") != "d3_multiscale" or config.get("loss_type") != "iou_aware":
+            raise ValueError("--init-checkpoint phải là checkpoint d3_multiscale với loss iou_aware")
+        missing, unexpected = model.load_state_dict(source["model_state_dict"], strict=False)
+        expected_missing = {name for name, param in model.named_parameters() if param.requires_grad}
+        if set(missing) != expected_missing or unexpected:
+            raise ValueError(f"Checkpoint S1-06 không khớp: missing={missing}, unexpected={unexpected}")
     val_criterion = None if skip_val_loss else criterion
     iou_aware = isinstance(criterion, Stage1IoUAwareLoss)
     center_scale = criterion.center_scale if iou_aware else 1.0
     model = model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(
+        (param for param in model.parameters() if param.requires_grad), lr=lr, weight_decay=weight_decay,
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=1e-5
     )
@@ -409,6 +431,7 @@ def run_stage1_training(
                     "config": {
                         "run_id": run_id,
                         "arch": arch,
+                        "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
                         "augment": augment,
                         "loss_type": loss_type,
                         "center_scale": center_scale,
@@ -523,6 +546,7 @@ def run_stage1_training(
     summary = {
         "run_id": run_id,
         "arch": arch,
+        "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
         "augment": augment,
         "loss_type": loss_type,
         "center_scale": center_scale,
@@ -552,7 +576,8 @@ def run_stage1_training(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3-Decoupled)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn", "d3_decoupled"], default="d1")
+    parser.add_argument("--arch", choices=("d1", "d2_fpn", *D3_ARCHITECTURES), default="d1")
+    parser.add_argument("--init-checkpoint", type=Path, help="Checkpoint S1-06 dùng cho d3_box_rescore")
     parser.add_argument("--loss-type", choices=["baseline", "iou_aware"], default="baseline")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -598,6 +623,7 @@ def main() -> None:
         precision=args.precision,
         loss_check_interval=args.loss_check_interval,
         skip_val_loss=args.skip_val_loss,
+        init_checkpoint=args.init_checkpoint,
     )
 
 
