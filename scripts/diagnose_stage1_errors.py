@@ -30,7 +30,7 @@ from src.datasets.stage1_dataset import DEFAULT_MANIFEST_PATH, Stage1Dataset, st
 from src.engine.trainer import get_device, set_seed
 from src.metrics import box_iou_xyxy
 from src.models.stage1_baseline import Stage1BaselineD1, decode_center_offsets, decode_stage1_outputs
-from src.models.stage1_decoupled import Stage1DecoupledD3
+from src.models.stage1_decoupled import Stage1DecoupledD3, Stage1MultiScaleDecoupledD3MS
 from src.utils.edge_profiler import targets_yolo_to_xyxy
 
 
@@ -84,8 +84,12 @@ def run_stage1_mechanism_diagnosis(
         model: torch.nn.Module = Stage1BaselineD1().to(device)
     elif resolved_arch == "d3_decoupled":
         model = Stage1DecoupledD3().to(device)
+    elif resolved_arch == "d3_multiscale":
+        model = Stage1MultiScaleDecoupledD3MS().to(device)
     else:
-        raise ValueError(f"diagnose_stage1_errors chỉ hỗ trợ kiến trúc 1-Head ('d1', 'd3_decoupled'), nhận: {resolved_arch}")
+        raise ValueError(
+            f"diagnose_stage1_errors chỉ hỗ trợ kiến trúc 1-Head ('d1', 'd3_decoupled', 'd3_multiscale'), nhận: {resolved_arch}"
+        )
 
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
@@ -104,6 +108,7 @@ def run_stage1_mechanism_diagnosis(
     killed_by_topk = 0
     border_hit, border_tot = 0, 0
     interior_hit, interior_tot = 0, 0
+    xlarge_hit, xlarge_tot = 0, 0
 
     with torch.inference_mode():
         for images, targets in loader:
@@ -148,6 +153,9 @@ def run_stage1_mechanism_diagnosis(
                     pos_cell_scores.append(float(gs[cell_idx]))
 
                     is_hit = gi in matched_gt
+                    if (bw * 416.0) * (bh * 416.0) >= 160.0 * 160.0:
+                        xlarge_tot += 1
+                        xlarge_hit += int(is_hit)
                     if is_border:
                         border_tot += 1
                         border_hit += int(is_hit)
@@ -202,6 +210,8 @@ def run_stage1_mechanism_diagnosis(
         "E2_interior_recall": round(interior_hit / max(interior_tot, 1) * 100.0, 2),
         "E2_z_stat": round(z_bord, 3),
         "E2_p_value": round(p_bord, 6),
+        "XLarge_ge160_recall": round(xlarge_hit / max(xlarge_tot, 1) * 100.0, 2),
+        "XLarge_ge160_matched": f"{xlarge_hit}/{xlarge_tot}",
     }
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -210,10 +220,10 @@ def run_stage1_mechanism_diagnosis(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kiểm định thống kê cơ chế lỗi E1 & E2 trên Stage 1")
+    parser = argparse.ArgumentParser(description="Kiểm định thống kê cơ chế lỗi E1, E2 & XLarge trên Stage 1")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", choices=["auto", "d1", "d3_decoupled"], default="auto")
+    parser.add_argument("--arch", choices=["auto", "d1", "d3_decoupled", "d3_multiscale"], default="auto")
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
