@@ -2,10 +2,9 @@
 """
 scripts/audit_stage1_baseline.py
 ================================
-Kiểm thử toàn diện & Phân tích lỗi đa chiều (Slicing Metrics + Visual Error Audit + Hard Edge Gate)
-cho mô hình Baseline Stage 1 (`D1` — Run `S1-01`) tuân thủ nghiêm ngặt `Specs/experiment_log.md`:
+Kiểm thử đa chiều, phân tích lỗi và đo ngân sách Edge AI của Stage 1.
 
-  1. Khóa cứng đánh giá trên tập `valid` của `clean Group Split` (`seed=42`, tuyệt đối không đụng `test`).
+  1. Mặc định đánh giá trên clean `valid`, hỗ trợ clean `test` với score và NMS đã chốt.
   2. Đo đầy đủ Tổng thể + Phân khúc hiểm (Slicing Metrics):
      - Person Recall (@0.25), Precision (@0.25), F1 (@0.25), mAP@50
      - Small-box Recall (< 32×32 px) vs Regular-box Recall (>= 32×32 px)
@@ -284,7 +283,7 @@ def measure_at_roi_target(preds, targets, raw_classes, roi_target):
 def run_stage1_audit(
     checkpoint_path: Path = Path("checkpoints/stage1_d1_best.pt"),
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
-    out_dir: Path = Path("checkpoints/audit_s1_01"),
+    out_dir: Path | None = None,
     run_id: str = "S1-01",
     arch: str = "auto",
     score_thr: float = 0.25,
@@ -292,7 +291,24 @@ def run_stage1_audit(
     device_pref: str = "auto",
     roi_target: float | None = None,
     max_batches: int | None = None,
+    split: str = "valid",
+    test_nms: str = "nms",
 ) -> Dict[str, object]:
+    if split not in {"valid", "test"}:
+        raise ValueError("Audit chỉ hỗ trợ split valid hoặc test.")
+    if split == "test" and roi_target is not None:
+        raise ValueError("Chọn --roi-target trên valid, rồi dùng --score-thr cố định trên test.")
+    if split == "test" and not 0.05 <= score_thr <= 1.0:
+        raise ValueError("Ngưỡng score test phải nằm trong [0.05, 1.0].")
+    if test_nms not in {"nms", "soft_nms"}:
+        raise ValueError("test_nms phải là nms hoặc soft_nms.")
+    if out_dir is None:
+        out_dir = Path("checkpoints/audit_s1_01" if split == "valid" else "checkpoints/test_stage1")
+    methods = {"standard_nms": "nms", "gaussian_soft_nms": "soft_nms"}
+    selected = "gaussian_soft_nms" if split == "test" and test_nms == "soft_nms" else "standard_nms"
+    if split == "test":
+        methods = {selected: methods[selected]}
+
     set_seed(seed)
     device = get_device(device_pref)
 
@@ -312,59 +328,64 @@ def run_stage1_audit(
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
 
-    valid_ds = Stage1Dataset(manifest_path=manifest_path, split="valid")
+    dataset = Stage1Dataset(manifest_path=manifest_path, split=split)
     if max_batches is not None:
         if max_batches < 1:
             raise ValueError("max_batches phải lớn hơn 0")
-        valid_ds.entries = valid_ds.entries[:32 * max_batches]
-    raw_classes = load_raw_behavior_classes_for_manifest(valid_ds)
-    loader = DataLoader(valid_ds, batch_size=32, shuffle=False, num_workers=0, collate_fn=stage1_collate_fn)
+        dataset.entries = dataset.entries[:32 * max_batches]
+    if len(dataset) == 0:
+        raise ValueError(f"Split {split} không có ảnh để đánh giá.")
+    raw_classes = load_raw_behavior_classes_for_manifest(dataset)
+    loader = DataLoader(dataset, batch_size=32, shuffle=False, num_workers=0, collate_fn=stage1_collate_fn)
 
-    preds_nms: List[dict] = []
-    preds_soft: List[dict] = []
+    predictions: Dict[str, List[dict]] = {name: [] for name in methods}
     gt_xyxy_list: List[dict] = []
     with torch.inference_mode():
         for imgs, tgts in loader:
             preds_raw = model(move_to_device(imgs, device))
-            preds_nms.extend(
-                decode_stage1_outputs(preds_raw, score_thr=0.05, nms_iou_thr=0.5, top_k=100,
-                                      max_detections=30, nms_type="nms", center_scale=center_scale)
-            )
-            preds_soft.extend(
-                decode_stage1_outputs(preds_raw, score_thr=0.05, soft_nms_sigma=0.5, top_k=100,
-                                      max_detections=30, nms_type="soft_nms", center_scale=center_scale)
-            )
+            for name, nms_type in methods.items():
+                predictions[name].extend(decode_stage1_outputs(
+                    preds_raw, score_thr=0.05, nms_iou_thr=0.5, soft_nms_sigma=0.5,
+                    top_k=100, max_detections=30, nms_type=nms_type, center_scale=center_scale,
+                ))
             gt_xyxy_list.extend(targets_yolo_to_xyxy(tgts))
 
-    det_nms = detection_metrics(preds_nms, gt_xyxy_list, iou_thr=0.5, score_thr=score_thr)
-    det_soft = detection_metrics(preds_soft, gt_xyxy_list, iou_thr=0.5, score_thr=score_thr)
-
-    slicing_nms = compute_stage1_slicing_metrics(preds_nms, gt_xyxy_list, raw_classes_per_image=raw_classes, score_thr=score_thr)
-    slicing_soft = compute_stage1_slicing_metrics(preds_soft, gt_xyxy_list, raw_classes_per_image=raw_classes, score_thr=score_thr)
+    metrics = {}
+    for name, preds in predictions.items():
+        det = detection_metrics(preds, gt_xyxy_list, iou_thr=0.5, score_thr=score_thr)
+        slices = compute_stage1_slicing_metrics(
+            preds, gt_xyxy_list, raw_classes_per_image=raw_classes, score_thr=score_thr,
+        )
+        metrics[name] = {"map50": round(float(det["map50"]), 4), **slices}
+    slicing_nms = metrics[selected]
+    preds_nms = predictions[selected]
 
     edge_prof = profile_edge_model(
         model,
         input_shape=(1, 3, 416, 416),
         device=device,
         postprocess_fn=lambda out: decode_stage1_outputs(
-            out, score_thr=score_thr, nms_type="nms", center_scale=center_scale,
+            out, score_thr=score_thr, nms_type=methods[selected], center_scale=center_scale,
         ),
         warmup=10,
         runs=40,
         budget=STAGE1_BUDGET,
-        sample_inputs=sample_stage1_latency_inputs(valid_ds),
+        sample_inputs=sample_stage1_latency_inputs(dataset),
     )
     edge_prof["size_mb"] = round(measure_model_size_mb(model), 4)
+    if split == "test" and edge_prof["latency_input"] == "valid_images":
+        edge_prof["latency_input"] = "test_images"
 
     worst_fn, worst_fp = collect_worst_error_samples(
-        valid_ds, preds_nms, gt_xyxy_list, raw_classes, score_thr=score_thr, top_n=15
+        dataset, preds_nms, gt_xyxy_list, raw_classes, score_thr=score_thr, top_n=15
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    fn_grid_path = out_dir / "worst_15_drowning_fn.png"
-    fp_grid_path = out_dir / "worst_15_background_fp.png"
-    render_error_grid(valid_ds, preds_nms, gt_xyxy_list, worst_fn, mode="fn", out_path=fn_grid_path, score_thr=score_thr)
-    render_error_grid(valid_ds, preds_nms, gt_xyxy_list, worst_fp, mode="fp", out_path=fp_grid_path, score_thr=score_thr)
+    prefix = "test_" if split == "test" else ""
+    fn_grid_path = out_dir / f"{prefix}worst_15_drowning_fn.png"
+    fp_grid_path = out_dir / f"{prefix}worst_15_background_fp.png"
+    render_error_grid(dataset, preds_nms, gt_xyxy_list, worst_fn, mode="fn", out_path=fn_grid_path, score_thr=score_thr)
+    render_error_grid(dataset, preds_nms, gt_xyxy_list, worst_fp, mode="fp", out_path=fp_grid_path, score_thr=score_thr)
 
     report = {
         "run_id": run_id,
@@ -372,20 +393,19 @@ def run_stage1_audit(
         "loss_type": loss_type,
         "center_scale": center_scale,
         "limited_run": max_batches is not None,
-        "split": "valid (clean Group Split — 0% test touched)",
+        "split": "valid (clean Group Split — 0% test touched)" if split == "valid" else "test (clean Group Split)",
+        "dataset_split": split,
+        "num_images": len(dataset),
+        "evaluation_nms": methods[selected],
+        "checkpoint": str(checkpoint_path),
+        "manifest": str(manifest_path),
+        "device": str(device),
         "seed": seed,
         "best_epoch": int(ckpt["epoch"]),
         "score_thr": score_thr,
         "edge_profile": edge_prof,
         "stage1_budget_ceiling": STAGE1_BUDGET,
-        "standard_nms": {
-            "map50": round(float(det_nms["map50"]), 4),
-            **slicing_nms,
-        },
-        "gaussian_soft_nms": {
-            "map50": round(float(det_soft["map50"]), 4),
-            **slicing_soft,
-        },
+        **metrics,
         "worst_15_drowning_fn": worst_fn,
         "worst_15_background_fp": worst_fp,
         "artifacts": {
@@ -396,10 +416,11 @@ def run_stage1_audit(
     if roi_target is not None:
         report["matched_roi_budget"] = {
             name: measure_at_roi_target(preds, gt_xyxy_list, raw_classes, roi_target)
-            for name, preds in (("standard_nms", preds_nms), ("gaussian_soft_nms", preds_soft))
+            for name, preds in predictions.items()
         }
 
-    report_path = out_dir / f"{run_id.lower().replace('-', '_')}_audit_report.json"
+    report_kind = "test" if split == "test" else "audit"
+    report_path = out_dir / f"{run_id.lower().replace('-', '_')}_{report_kind}_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     beh = slicing_nms["behavior_class_recall"]
@@ -407,14 +428,14 @@ def run_stage1_audit(
     fp_tax = slicing_nms["fp_taxonomy"]
 
     print("=" * 90)
-    print(f"[AUDIT {run_id} | Stage1] split=valid ({len(valid_ds):,} imgs, {slicing_nms['num_gt']:,} GT) | Best Epoch={ckpt['epoch']}")
+    print(f"[AUDIT {run_id} | Stage1] split={split} ({len(dataset):,} imgs, {slicing_nms['num_gt']:,} GT) | NMS={methods[selected]} | Best Epoch={ckpt['epoch']}")
     print("=" * 90)
     print(f"  1. TỔNG THỂ (@score_thr={score_thr}):")
     print(f"     - Person Recall         : {slicing_nms['person_recall']*100:6.2f}% ({slicing_nms['tp']}/{slicing_nms['num_gt']})")
     print(f"     - Precision             : {slicing_nms['precision']*100:6.2f}% ({slicing_nms['tp']}/{slicing_nms['num_pred_at_thr']} boxes, TB {slicing_nms['avg_pred_per_image']:.2f} box/ảnh)")
-    print(f"     - F1-Score (@0.25)      : {slicing_nms['f1']*100:6.2f}% | mAP@50 (Full PR): {det_nms['map50']*100:6.2f}%")
+    print(f"     - F1-Score              : {slicing_nms['f1']*100:6.2f}% | mAP@50 (Full PR): {slicing_nms['map50']*100:6.2f}%")
     print(f"  2. SLICING THEO KÍCH THƯỚC & MẬT ĐỘ ĐÁM ĐÔNG:")
-    print(f"     - Small-box (<32×32 px) : {slicing_nms['small_box_recall']*100:6.2f}% ({slicing_nms['matched_small_gt']}/{slicing_nms['num_small_gt']}) | Soft-NMS: {slicing_soft['small_box_recall']*100:6.2f}%")
+    print(f"     - Small-box (<32×32 px) : {slicing_nms['small_box_recall']*100:6.2f}% ({slicing_nms['matched_small_gt']}/{slicing_nms['num_small_gt']})")
     print(f"     - Regular-box (>=32²)   : {slicing_nms['regular_box_recall']*100:6.2f}%")
     print(f"     - XLarge (area>=160²)   : {slicing_nms['xlarge_box_recall']*100:6.2f}% ({slicing_nms['matched_xlarge_gt']}/{slicing_nms['num_xlarge_gt']})")
     print(f"     - Border (within 1%)    : {slicing_nms['border_recall']*100:6.2f}% ({slicing_nms['matched_border_gt']}/{slicing_nms['num_border_gt']})")
@@ -437,20 +458,24 @@ def run_stage1_audit(
 
 def main() -> None:
     matplotlib.use("Agg")
-    parser = argparse.ArgumentParser(description="Kiểm thử đa chiều & soi lỗi Baseline Stage 1 D1 (S1-01)")
+    parser = argparse.ArgumentParser(description="Đánh giá và phân tích lỗi Stage 1 trên clean valid hoặc test")
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/stage1_d1_best.pt"))
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/audit_s1_01"))
+    parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--run-id", type=str, default="S1-01")
     parser.add_argument("--arch", choices=("auto", "d1", "d2_fpn", *D3_ARCHITECTURES), default="auto")
     parser.add_argument("--score-thr", type=float, default=0.25)
+    parser.add_argument("--split", choices=("valid", "test"), default="valid")
+    parser.add_argument("--test-nms", choices=("nms", "soft_nms"), default="nms")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--roi-target", type=float, help="Số ROI/ảnh mục tiêu khi so các checkpoint")
-    parser.add_argument("--max-batches", type=int, help="Giới hạn số batch valid khi smoke test")
+    parser.add_argument("--max-batches", type=int, help="Giới hạn số batch khi smoke test")
     args = parser.parse_args()
     if args.roi_target is not None and not (0 <= args.roi_target <= 30):
         parser.error("--roi-target phải nằm trong [0, 30]")
+    if args.split == "test" and args.roi_target is not None:
+        parser.error("--roi-target chỉ dùng trên valid; truyền ngưỡng đã chốt qua --score-thr")
 
     run_stage1_audit(
         checkpoint_path=args.checkpoint,
@@ -463,6 +488,8 @@ def main() -> None:
         device_pref=args.device,
         roi_target=args.roi_target,
         max_batches=args.max_batches,
+        split=args.split,
+        test_nms=args.test_nms,
     )
 
 

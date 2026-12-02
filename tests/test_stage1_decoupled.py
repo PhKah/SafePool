@@ -131,6 +131,11 @@ def test_stage1_decoupled_d3_mps_forward_backward() -> None:
     assert loss.isfinite().item()
 
 
+def test_stage1_test_audit_rejects_threshold_calibration() -> None:
+    with pytest.raises(ValueError, match="score-thr cố định"):
+        run_stage1_audit(split="test", roi_target=4.01)
+
+
 def test_s1_05_train_audit_and_diagnose_smoke(tmp_path: Path) -> None:
     manifest = Path("data/stage1/manifest.json")
     if not manifest.is_file():
