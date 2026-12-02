@@ -416,6 +416,8 @@ def run_stage1_audit(
     print(f"  2. SLICING THEO KÍCH THƯỚC & MẬT ĐỘ ĐÁM ĐÔNG:")
     print(f"     - Small-box (<32×32 px) : {slicing_nms['small_box_recall']*100:6.2f}% ({slicing_nms['matched_small_gt']}/{slicing_nms['num_small_gt']}) | Soft-NMS: {slicing_soft['small_box_recall']*100:6.2f}%")
     print(f"     - Regular-box (>=32²)   : {slicing_nms['regular_box_recall']*100:6.2f}%")
+    print(f"     - XLarge (area>=160²)   : {slicing_nms['xlarge_box_recall']*100:6.2f}% ({slicing_nms['matched_xlarge_gt']}/{slicing_nms['num_xlarge_gt']})")
+    print(f"     - Border (within 1%)    : {slicing_nms['border_recall']*100:6.2f}% ({slicing_nms['matched_border_gt']}/{slicing_nms['num_border_gt']})")
     print(f"     - Sparse (1–2 người)    : {slicing_nms['sparse_recall']*100:6.2f}% ({slicing_nms['matched_sparse_gt']}/{slicing_nms['num_sparse_gt']})")
     print(f"     - Crowded (>=3 người)   : {slicing_nms['crowded_recall']*100:6.2f}% ({slicing_nms['matched_crowded_gt']}/{slicing_nms['num_crowded_gt']})")
     print(f"  3. SLICING THEO NHÃN HÀNH VI GỐC (TÁC ĐỘNG LÊN STAGE 2):")

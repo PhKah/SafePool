@@ -228,6 +228,22 @@ def test_compute_stage1_slicing_metrics_taxonomy_and_behavior():
     assert beh["matched"] == {0: 1, 1: 1, 2: 1}
 
 
+def test_stage1_slicing_reports_xlarge_area_and_border_recall():
+    # Hộp rộng nhưng thấp vẫn là XLarge theo diện tích. Hộp sát mép là GT riêng.
+    boxes = np.array([[0.10, 0.10, 0.90, 0.30], [0.005, 0.45, 0.15, 0.60]])
+    predictions = [{"boxes": boxes, "scores": np.array([0.8, 0.2])}]
+    targets = [{"boxes": boxes}]
+
+    strict = compute_stage1_slicing_metrics(predictions, targets, score_thr=0.25)
+    relaxed = compute_stage1_slicing_metrics(predictions, targets, score_thr=0.15)
+
+    assert strict["num_xlarge_gt"] == strict["matched_xlarge_gt"] == 1
+    assert strict["xlarge_box_recall"] == 1.0
+    assert strict["num_border_gt"] == 1
+    assert strict["border_recall"] == 0.0
+    assert relaxed["border_recall"] == 1.0
+
+
 def test_train_stage1_smoke_pipeline(tmp_path):
     """Chạy thử 2 epochs x 2 batches với dữ liệu thật để xác nhận toàn bộ pipeline khớp nối."""
     manifest = Path("data/stage1/manifest.json")

@@ -355,7 +355,7 @@ def compute_stage1_slicing_metrics(
     """
     Bộ kiểm thử đa chiều (Slicing Metrics & Error Taxonomy) cho Stage 1 theo `Specs/experiment_log.md`:
       1. Tổng thể tại `score_thr`: Person Recall, Precision, F1, số hộp dự đoán TB/ảnh.
-      2. Phân khúc kích thước: Small-box Recall (`< 32×32 px`) vs Regular-box Recall (`>= 32×32 px`).
+      2. Phân khúc kích thước và vị trí: Small-box, Regular-box, XLarge theo diện tích và box sát mép.
       3. Phân khúc mật độ người: Crowded Recall (`>= 3` người/ảnh) vs Sparse Recall (`1–2` người/ảnh).
       4. Phân khúc theo 3 nhãn hành vi gốc (`0: Drowning`, `1: Out-of-water`, `2: Swimming`) nếu cung cấp `raw_classes_per_image`.
       5. Giải phẫu lỗi FN (`poor_loc`, `low_score`, `complete_miss`) và FP (`duplicate_cluster`, `background_noise`).
@@ -369,6 +369,8 @@ def compute_stage1_slicing_metrics(
     tp_total, fp_total, num_gt_total = 0, 0, 0
     num_small_gt, matched_small_gt = 0, 0
     num_regular_gt, matched_regular_gt = 0, 0
+    num_xlarge_gt, matched_xlarge_gt = 0, 0
+    num_border_gt, matched_border_gt = 0, 0
     num_crowded_gt, matched_crowded_gt = 0, 0
     num_sparse_gt, matched_sparse_gt = 0, 0
 
@@ -433,12 +435,19 @@ def compute_stage1_slicing_metrics(
         # Kích thước & Mật độ
         widths_px = np.clip(gt[:, 2] - gt[:, 0], 0.0, None) * img_w
         heights_px = np.clip(gt[:, 3] - gt[:, 1], 0.0, None) * img_h
-        is_small = (widths_px * heights_px) < small_area_px
+        areas_px = widths_px * heights_px
+        is_small = areas_px < small_area_px
+        is_xlarge = areas_px >= 160.0**2
+        is_border = (gt[:, :2] <= 0.01).any(axis=1) | (gt[:, 2:] >= 0.99).any(axis=1)
 
         num_small_gt += int(is_small.sum())
         matched_small_gt += int(gt_matched[is_small].sum())
         num_regular_gt += int((~is_small).sum())
         matched_regular_gt += int(gt_matched[~is_small].sum())
+        num_xlarge_gt += int(is_xlarge.sum())
+        matched_xlarge_gt += int(gt_matched[is_xlarge].sum())
+        num_border_gt += int(is_border.sum())
+        matched_border_gt += int(gt_matched[is_border].sum())
 
         if n_gt >= crowded_min_gt:
             num_crowded_gt += n_gt
@@ -500,6 +509,12 @@ def compute_stage1_slicing_metrics(
         "regular_box_recall": float(safe_div(matched_regular_gt, num_regular_gt)),
         "num_small_gt": num_small_gt,
         "matched_small_gt": matched_small_gt,
+        "xlarge_box_recall": float(safe_div(matched_xlarge_gt, num_xlarge_gt)),
+        "num_xlarge_gt": num_xlarge_gt,
+        "matched_xlarge_gt": matched_xlarge_gt,
+        "border_recall": float(safe_div(matched_border_gt, num_border_gt)),
+        "num_border_gt": num_border_gt,
+        "matched_border_gt": matched_border_gt,
         "crowded_recall": float(safe_div(matched_crowded_gt, num_crowded_gt)),
         "sparse_recall": float(safe_div(matched_sparse_gt, num_sparse_gt)),
         "num_crowded_gt": num_crowded_gt,
