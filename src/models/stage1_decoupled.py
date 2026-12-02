@@ -1,17 +1,12 @@
 """
 src/models/stage1_decoupled.py
 ==============================
-S1-05 (EXP-SLOT-4 — Stage 1): Kiến trúc `Stage1DecoupledD3` (`1-Head 26×26` — `Decoupled Boundary-Sharp IoU Head`).
-
-Thiết kế trực tiếp từ kiểm định thống kê trên `S1-04` (`N = 2,987` GT boxes tập `valid`):
-  1. Giữ nguyên 100% xương sống `D1` (`stem_c3` 416->52 + `stage_c4` 52->26) và xuất duy nhất 1 lưới `[B, 5, 26, 26]`
-     để ngăn chặn tuyệt đối hiện tượng phân mảnh bộ phận tay/đầu từng gặp ở `S1-03` (`52×52`).
-  2. Chữa E1 (Phình hộp `median 1.711× GT` ở `339/535` ca `poor_loc`) & E2 (Tụt `-10.27%` Recall ở `586` hộp mép ảnh,
-     `p = 1e-6`): Bỏ lớp tích chập giãn `dilation=2` zero-pad ở Head, thay bằng tích chập đặc `dilation=1` với
-     `padding_mode='replicate'` kết hợp nén biên sắc nét từ `C3 (52×52 -> 26×26)`.
-  3. Chữa E1 (Đảo ngược thứ hạng Điểm–IoU làm `NMS` xóa nhầm `231` hộp đạt `IoU >= 0.50`, `Pearson r = 0.335`):
-     Tách độc lập nhánh `reg_branch` (`[B, 4, 26, 26]`) và nhánh `iou_obj_branch` (`[B, 1, 26, 26]`), trong đó
-     `iou_obj_branch` nhận ghép thêm hình học hộp dự đoán `sigmoid(raw_box.detach())` để chấm điểm độ khít phi tuyến.
+S1-05 & S1-06 (Stage 1): Họ kiến trúc Decoupled IoU-Aware 1-Head `26×26`:
+  - `Stage1DecoupledD3` (`S1-05`): Nối biên `c3_down (52->26)` + tích chập đặc `dilation=1 replicate` + tách 2 nhánh
+    `reg` / `iou_obj` (`mAP@50 = 52.76%`, `Small-box = 71.78%`, `Border = 68.09%`).
+  - `Stage1MultiScaleDecoupledD3MS` (`S1-06`): Thay 4 lớp `3×3` thuần `d=1` trong Head bằng khối chia đôi kênh song song
+    `DualScaleConvBNSiLUReplicate` (`48ch d=1 + 48ch d=2/3`, đều `padding_mode='replicate'`) để khôi phục vùng tiếp nhận
+    cực đại `RF_max = 303 px` cho nhóm mục tiêu cận cảnh `XLarge >= 160×160 px` với `+0` Params và `+0` FLOPs so với `D3`.
 """
 
 from __future__ import annotations
@@ -52,6 +47,51 @@ class ConvBNSiLUReplicate(nn.Module):
         return self.act(self.bn(self.conv(x)))
 
 
+class DualScaleConvBNSiLUReplicate(nn.Module):
+    """
+    Khối tích chập đa tầm nhìn chia đôi kênh song song (+0 Params / +0 FLOPs so với Conv3×3 đơn):
+      - Nửa kênh đầu (`dilation=1, replicate`): giữ biên cục bộ sắc nét cho Small/Medium/Crowded.
+      - Nửa kênh sau (`dilation=wide_dilation, replicate`): mở rộng RF cho XLarge >= 160 px mà không nhiễu mép ảnh.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        wide_dilation: int = 2,
+    ) -> None:
+        super().__init__()
+        if out_channels < 2 or out_channels % 2 != 0:
+            raise ValueError(f"out_channels phải chẵn >= 2, nhận: {out_channels}")
+        half = out_channels // 2
+        self.conv_local = nn.Conv2d(
+            in_channels,
+            half,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            dilation=1,
+            padding_mode="replicate",
+            bias=False,
+        )
+        self.conv_wide = nn.Conv2d(
+            in_channels,
+            out_channels - half,
+            kernel_size=3,
+            stride=1,
+            padding=wide_dilation,
+            dilation=wide_dilation,
+            padding_mode="replicate",
+            bias=False,
+        )
+        self.bn = nn.BatchNorm2d(out_channels)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.cat((self.conv_local(x), self.conv_wide(x)), dim=1)
+        return self.act(self.bn(out))
+
+
 class Stage1DecoupledD3(nn.Module):
     """
     Single-Scale Decoupled Boundary-Sharp IoU Person Localizer (`D3`, `26×26` tại input `416×416`, 0% pretrained).
@@ -69,7 +109,6 @@ class Stage1DecoupledD3(nn.Module):
         prior_prob: float = 0.01,
     ) -> None:
         super().__init__()
-        # Giữ nguyên cấu trúc xương sống của Stage1BaselineD1 (backbone[0..3] -> C3, backbone[4..6] -> C4)
         self.stem_c3 = nn.Sequential(
             ConvBNSiLU(in_channels, 32, kernel_size=3, stride=2, padding=1),          # 416 -> 208
             ConvBNSiLU(32, 64, kernel_size=3, stride=2, padding=1),                   # 208 -> 104
@@ -86,14 +125,12 @@ class Stage1DecoupledD3(nn.Module):
         self.c3_down = ConvBNSiLUReplicate(128, c3_skip_channels, kernel_size=3, stride=2, padding=1)
         self.c4_proj = ConvBNSiLU(160, c4_proj_channels, kernel_size=1, stride=1, padding=0)
 
-        # Nhánh 1: Hồi quy khung bao độc lập (dilation=1, bảo toàn biên không phình hộp)
         self.reg_stem = nn.Sequential(
             ConvBNSiLUReplicate(fused_channels, head_channels, kernel_size=3, stride=1, padding=1),
             ConvBNSiLUReplicate(head_channels, head_channels, kernel_size=3, stride=1, padding=1),
         )
         self.reg_out = nn.Conv2d(head_channels, 4, kernel_size=1, stride=1, padding=0, bias=True)
 
-        # Nhánh 2: Chấm điểm IoU-Aware Objectness độc lập, điều kiện hóa trên hình học hộp .detach()
         self.obj_conv1 = ConvBNSiLUReplicate(fused_channels, head_channels, kernel_size=3, stride=1, padding=1)
         self.obj_conv2 = ConvBNSiLUReplicate(head_channels + 4, head_channels, kernel_size=3, stride=1, padding=1)
         self.obj_out = nn.Conv2d(head_channels, 1, kernel_size=1, stride=1, padding=0, bias=True)
@@ -110,7 +147,6 @@ class Stage1DecoupledD3(nn.Module):
                 nn.init.ones_(m.weight)
                 nn.init.zeros_(m.bias)
 
-        # Safeguard 1: Khởi tạo đầu ra an toàn đồng nhất với Stage1BaselineD1
         nn.init.normal_(self.reg_out.weight, mean=0.0, std=0.01)
         nn.init.normal_(self.obj_out.weight, mean=0.0, std=0.01)
         assert self.reg_out.bias is not None and self.obj_out.bias is not None
@@ -133,3 +169,35 @@ class Stage1DecoupledD3(nn.Module):
         obj_logit = self.obj_out(obj_feat)
 
         return torch.cat((obj_logit, raw_box), dim=1)
+
+
+class Stage1MultiScaleDecoupledD3MS(Stage1DecoupledD3):
+    """
+    S1-06 (`D3-MS`): Kế thừa nguyên vẹn `Stage1DecoupledD3`, chỉ thay 4 lớp tích chập `3×3` thuần `d=1` trong Head
+    bằng `DualScaleConvBNSiLUReplicate` (`d=1 + d=2` ở tầng 1, `d=1 + d=3` ở tầng 2) với `+0` Params và `+0` FLOPs.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        c3_skip_channels: int = 48,
+        c4_proj_channels: int = 112,
+        head_channels: int = 96,
+        prior_prob: float = 0.01,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            c3_skip_channels=c3_skip_channels,
+            c4_proj_channels=c4_proj_channels,
+            head_channels=head_channels,
+            prior_prob=prior_prob,
+        )
+        fused_channels = c3_skip_channels + c4_proj_channels
+        self.reg_stem = nn.Sequential(
+            DualScaleConvBNSiLUReplicate(fused_channels, head_channels, wide_dilation=2),
+            DualScaleConvBNSiLUReplicate(head_channels, head_channels, wide_dilation=3),
+        )
+        self.obj_conv1 = DualScaleConvBNSiLUReplicate(fused_channels, head_channels, wide_dilation=2)
+        self.obj_conv2 = DualScaleConvBNSiLUReplicate(head_channels + 4, head_channels, wide_dilation=3)
+
+        self._init_weights(prior_prob=prior_prob)

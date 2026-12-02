@@ -46,7 +46,7 @@ from src.models.stage1_baseline import (
     Stage1BaselineLoss,
     decode_stage1_outputs,
 )
-from src.models.stage1_decoupled import Stage1DecoupledD3
+from src.models.stage1_decoupled import Stage1DecoupledD3, Stage1MultiScaleDecoupledD3MS
 from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
 from src.models.stage1_iou_loss import Stage1IoUAwareLoss
 from src.utils.edge_profiler import (
@@ -233,22 +233,26 @@ def _build_stage1_loader(
 
 
 def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -> tuple[nn.Module, nn.Module]:
-    """Khởi tạo kiến trúc Stage 1 (`d1`, `d3_decoupled` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    """Khởi tạo kiến trúc Stage 1 (`d1`, `d3_decoupled`, `d3_multiscale` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss."""
     if loss_type == "iou_aware":
         if arch == "d1":
             return Stage1BaselineD1(), Stage1IoUAwareLoss()
         if arch == "d3_decoupled":
             return Stage1DecoupledD3(), Stage1IoUAwareLoss()
-        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head (D1 / D3-Decoupled).")
+        if arch == "d3_multiscale":
+            return Stage1MultiScaleDecoupledD3MS(), Stage1IoUAwareLoss()
+        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head (D1 / D3-Decoupled / D3-MultiScale).")
     if loss_type != "baseline":
         raise ValueError(f"loss_type không hợp lệ: {loss_type}")
     if arch == "d1":
         return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d3_decoupled":
         return Stage1DecoupledD3(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch == "d3_multiscale":
+        return Stage1MultiScaleDecoupledD3MS(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d2_fpn":
         return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
-    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1', 'd2_fpn' hoặc 'd3_decoupled'.")
+    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1', 'd2_fpn', 'd3_decoupled' hoặc 'd3_multiscale'.")
 
 
 def _training_amp_dtype(device: torch.device, precision: str) -> Optional[torch.dtype]:
@@ -550,9 +554,9 @@ def run_stage1_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3-Decoupled)")
+    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3-Decoupled / D3-MultiScale)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn", "d3_decoupled"], default="d1")
+    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn", "d3_decoupled", "d3_multiscale"], default="d1")
     parser.add_argument("--loss-type", choices=["baseline", "iou_aware"], default="baseline")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
