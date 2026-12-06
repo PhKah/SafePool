@@ -212,6 +212,25 @@ def test_move_to_device_handles_variable_length_box_targets():
     assert move_to_device({"a": [torch.ones(1)], "b": "x"}, torch.device("cpu"))["b"] == "x"
 
 
+@pytest.mark.parametrize("loss_values, expected", [([2.0, 5.0], 3.0), ([2.0, float("nan")], None)])
+def test_periodic_loss_check_flushes_partial_window(loss_values, expected):
+    torch, nn, DL, TD, _, _, _, train_one_epoch = _torch_stack()
+    loader = DL(TD(torch.ones(3, 1), torch.zeros(3)), batch_size=2)
+    model = nn.Linear(1, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    values = iter(loss_values)
+
+    def criterion(preds, targets):
+        return preds.sum() * 0 + next(values)
+
+    if expected is None:
+        with pytest.raises(FloatingPointError, match="cuối epoch"):
+            train_one_epoch(model, loader, criterion, optimizer, torch.device("cpu"), loss_check_interval=32)
+    else:
+        result = train_one_epoch(model, loader, criterion, optimizer, torch.device("cpu"), loss_check_interval=32)
+        assert result == {"loss": expected, "num_samples": 3}
+
+
 def test_train_one_epoch_with_tuple_targets_stage1_style():
     torch, nn, DL, TD, evaluate, get_device, set_seed, train_one_epoch = _torch_stack()
     set_seed(0)

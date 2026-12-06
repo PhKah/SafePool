@@ -68,28 +68,64 @@ def train_one_epoch(
     device: torch.device,
     grad_clip: Optional[float] = None,
     max_batches: Optional[int] = None,
+    targets_on_cpu: bool = False,
+    amp_dtype: Optional[torch.dtype] = None,
+    scaler: Optional[torch.amp.GradScaler] = None,
+    loss_check_interval: int = 1,
 ) -> dict:
     """Train 1 epoch. Trả {'loss': trung bình theo mẫu, 'num_samples': int}. Ném FloatingPointError nếu loss NaN/Inf."""
+    if loss_check_interval < 1:
+        raise ValueError("loss_check_interval phải >= 1")
     model.train()
     loss_sum, n_samples = 0.0, 0
+    # Chế độ định kỳ có thể phát hiện loss lỗi sau một số optimizer step.
+    device_loss_sum = torch.zeros((), device=device, dtype=torch.float32) if loss_check_interval > 1 else None
     for step, (inputs, targets) in enumerate(loader):
         if max_batches is not None and step >= max_batches:
             break
-        inputs, targets = move_to_device(inputs, device), move_to_device(targets, device)
+        inputs = move_to_device(inputs, device)
+        if not targets_on_cpu:
+            targets = move_to_device(targets, device)
         optimizer.zero_grad(set_to_none=True)
-        loss = criterion(model(inputs), targets)
-        loss_value = loss.item()  # float Python -> không giữ đồ thị autograd (tránh rò rỉ VRAM)
-        if not math.isfinite(loss_value):
-            raise FloatingPointError(f"Loss không hữu hạn ({loss_value}) tại step {step}")
-        loss.backward()
+        if amp_dtype is None:
+            preds = model(inputs)
+        else:
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype):
+                preds = model(inputs)
+            # D1 trả tensor, D2-FPN trả tuple. Giữ loss và hình học box ở FP32.
+            preds = preds.float() if isinstance(preds, torch.Tensor) else tuple(p.float() for p in preds)
+        loss = criterion(preds, targets)
+        bs = inputs.size(0)
+        if device_loss_sum is None:
+            loss_value = loss.item()
+            if not math.isfinite(loss_value):
+                raise FloatingPointError(f"Loss không hữu hạn ({loss_value}) tại step {step}")
+            loss_sum += loss_value * bs
+        else:
+            device_loss_sum.add_(loss.detach().float() * bs)
+            if (step + 1) % loss_check_interval == 0 and not math.isfinite(device_loss_sum.item()):
+                raise FloatingPointError(f"Loss tích lũy không hữu hạn tại step {step}")
+
+        if scaler is None:
+            loss.backward()
+        else:
+            scaler.scale(loss).backward()
+            if grad_clip is not None:
+                scaler.unscale_(optimizer)
         if grad_clip is not None:
             nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-        optimizer.step()
-        bs = inputs.size(0)
-        loss_sum += loss_value * bs
+        if scaler is None:
+            optimizer.step()
+        else:
+            scaler.step(optimizer)
+            scaler.update()
         n_samples += bs
     if n_samples == 0:
         raise ValueError("DataLoader rỗng — không có batch nào để train")
+    if device_loss_sum is not None:
+        loss_sum = device_loss_sum.item()
+        if not math.isfinite(loss_sum):
+            raise FloatingPointError("Loss tích lũy không hữu hạn ở cuối epoch")
     return {"loss": loss_sum / n_samples, "num_samples": n_samples}
 
 
