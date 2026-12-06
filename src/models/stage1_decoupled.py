@@ -1,12 +1,14 @@
 """
 src/models/stage1_decoupled.py
 ==============================
-S1-05 & S1-06 (Stage 1): Họ kiến trúc Decoupled IoU-Aware 1-Head `26×26`:
+S1-05, S1-06 & S1-08 (Stage 1): Họ kiến trúc Decoupled IoU-Aware 1-Head `26×26`:
   - `Stage1DecoupledD3` (`S1-05`): Nối biên `c3_down (52->26)` + tích chập đặc `dilation=1 replicate` + tách 2 nhánh
     `reg` / `iou_obj` (`mAP@50 = 52.76%`, `Small-box = 71.78%`, `Border = 68.09%`).
   - `Stage1MultiScaleDecoupledD3MS` (`S1-06`): Thay 4 lớp `3×3` thuần `d=1` trong Head bằng khối chia đôi kênh song song
     `DualScaleConvBNSiLUReplicate` (`48ch d=1 + 48ch d=2/3`, đều `padding_mode='replicate'`) để khôi phục vùng tiếp nhận
     cực đại `RF_max = 303 px` cho nhóm mục tiêu cận cảnh `XLarge >= 160×160 px` với `+0` Params và `+0` FLOPs so với `D3`.
+  - `Stage1ScaleGatedDecoupledD3MS` (`S1-08`, PA 2): Gắn cổng chú ý không gian nhẹ `2.0 × softmax(Conv1×1)` lên từng khối
+    `DualScaleConvBNSiLUReplicate` để điều tiết động tỷ lệ giữa nhánh `d=1` và `d=2/3` theo từng ô `(y, x)`.
 """
 
 from __future__ import annotations
@@ -90,6 +92,50 @@ class DualScaleConvBNSiLUReplicate(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.cat((self.conv_local(x), self.conv_wide(x)), dim=1)
         return self.act(self.bn(out))
+
+
+class ScaleGatedDualScaleConvBNSiLUReplicate(DualScaleConvBNSiLUReplicate):
+    """
+    Khối DualScale gắn cổng chọn tỷ lệ không gian nhẹ (`2.0 * softmax`):
+      - `g_local(y, x) + g_wide(y, x) = 2.0`, khởi tạo tại ~`[1.0, 1.0]` để xuất phát tương đương `S1-06`.
+      - Điều tiết động nhánh cục bộ `d=1` vs nhánh rộng `d=2/3` theo từng ô lưới `(y, x)`.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        wide_dilation: int = 2,
+        gate_hidden: int = 24,
+    ) -> None:
+        super().__init__(in_channels=in_channels, out_channels=out_channels, wide_dilation=wide_dilation)
+        self.half_channels = out_channels // 2
+        self.scale_gate = nn.Sequential(
+            nn.Conv2d(out_channels, gate_hidden, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(gate_hidden),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(gate_hidden, 2, kernel_size=1, stride=1, padding=0, bias=True),
+        )
+        self.init_gate()
+
+    def init_gate(self) -> None:
+        """Khởi tạo cổng gần đồng nhất `[1.0, 1.0]` (không làm méo phương sai đặc trưng ở Epoch 0)."""
+        last_conv = self.scale_gate[-1]
+        assert isinstance(last_conv, nn.Conv2d)
+        nn.init.normal_(last_conv.weight, mean=0.0, std=1e-3)
+        if last_conv.bias is not None:
+            with torch.no_grad():
+                last_conv.bias.zero_()
+
+    def compute_scale_gate(self, feat: torch.Tensor) -> torch.Tensor:
+        """Trả về tensor trọng số `[B, 2, H, W]` gồm `(g_local, g_wide)` trong `(0, 2)`."""
+        return 2.0 * torch.softmax(self.scale_gate(feat), dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feat = super().forward(x)
+        gates = self.compute_scale_gate(feat)
+        feat_local, feat_wide = feat.split(self.half_channels, dim=1)
+        return torch.cat((feat_local * gates[:, 0:1], feat_wide * gates[:, 1:2]), dim=1)
 
 
 class Stage1DecoupledD3(nn.Module):
@@ -181,6 +227,19 @@ class Stage1MultiScaleDecoupledD3MS(Stage1DecoupledD3):
     bằng `DualScaleConvBNSiLUReplicate` (`d=1 + d=2` ở tầng 1, `d=1 + d=3` ở tầng 2) với `+0` Params và `+0` FLOPs.
     """
 
+    def _build_dualscale_head(
+        self,
+        fused_channels: int,
+        head_channels: int,
+        block_cls: type[DualScaleConvBNSiLUReplicate],
+    ) -> None:
+        self.reg_stem = nn.Sequential(
+            block_cls(fused_channels, head_channels, wide_dilation=2),
+            block_cls(head_channels, head_channels, wide_dilation=3),
+        )
+        self.obj_conv1 = block_cls(fused_channels, head_channels, wide_dilation=2)
+        self.obj_conv2 = block_cls(head_channels + 4, head_channels, wide_dilation=3)
+
     def __init__(
         self,
         in_channels: int = 3,
@@ -196,15 +255,47 @@ class Stage1MultiScaleDecoupledD3MS(Stage1DecoupledD3):
             head_channels=head_channels,
             prior_prob=prior_prob,
         )
-        fused_channels = c3_skip_channels + c4_proj_channels
-        self.reg_stem = nn.Sequential(
-            DualScaleConvBNSiLUReplicate(fused_channels, head_channels, wide_dilation=2),
-            DualScaleConvBNSiLUReplicate(head_channels, head_channels, wide_dilation=3),
+        self._build_dualscale_head(
+            fused_channels=c3_skip_channels + c4_proj_channels,
+            head_channels=head_channels,
+            block_cls=DualScaleConvBNSiLUReplicate,
         )
-        self.obj_conv1 = DualScaleConvBNSiLUReplicate(fused_channels, head_channels, wide_dilation=2)
-        self.obj_conv2 = DualScaleConvBNSiLUReplicate(head_channels + 4, head_channels, wide_dilation=3)
-
         self._init_weights(prior_prob=prior_prob)
+
+
+class Stage1ScaleGatedDecoupledD3MS(Stage1MultiScaleDecoupledD3MS):
+    """
+    S1-08 (`SK-D3MS`, PA 2): Kế thừa kiến trúc `Stage1MultiScaleDecoupledD3MS` (5 kênh, `Stage1IoUAwareLoss`),
+    thay 4 khối Head bằng `ScaleGatedDualScaleConvBNSiLUReplicate` để điều tiết động nhánh `d=1` vs `d=2/3`.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        c3_skip_channels: int = 48,
+        c4_proj_channels: int = 112,
+        head_channels: int = 96,
+        prior_prob: float = 0.01,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            c3_skip_channels=c3_skip_channels,
+            c4_proj_channels=c4_proj_channels,
+            head_channels=head_channels,
+            prior_prob=prior_prob,
+        )
+        self._build_dualscale_head(
+            fused_channels=c3_skip_channels + c4_proj_channels,
+            head_channels=head_channels,
+            block_cls=ScaleGatedDualScaleConvBNSiLUReplicate,
+        )
+        self._init_weights(prior_prob=prior_prob)
+
+    def _init_weights(self, prior_prob: float = 0.01) -> None:
+        super()._init_weights(prior_prob=prior_prob)
+        for m in self.modules():
+            if isinstance(m, ScaleGatedDualScaleConvBNSiLUReplicate):
+                m.init_gate()
 
 
 class Stage1MultiScaleDecoupledD3MSIoU(Stage1MultiScaleDecoupledD3MS):
@@ -238,3 +329,11 @@ class Stage1MultiScaleDecoupledD3MSIoU(Stage1MultiScaleDecoupledD3MS):
         obj_logit, raw_box, reg_feat = self._forward_features(x)
         iou_logit = self.iou_out(reg_feat)
         return torch.cat((obj_logit, raw_box, iou_logit), dim=1)
+
+
+DECOUPLED_ARCH_REGISTRY = {
+    "d3_decoupled": Stage1DecoupledD3,
+    "d3_multiscale": Stage1MultiScaleDecoupledD3MS,
+    "d3_scale_gated": Stage1ScaleGatedDecoupledD3MS,
+    "d3_multiscale_iou": Stage1MultiScaleDecoupledD3MSIoU,
+}

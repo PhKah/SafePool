@@ -10,9 +10,11 @@ from scripts.audit_stage1_baseline import run_stage1_audit
 from scripts.diagnose_stage1_errors import run_stage1_mechanism_diagnosis
 from src.models.stage1_baseline import _decode_single_grid
 from src.models.stage1_decoupled import (
+    ScaleGatedDualScaleConvBNSiLUReplicate,
     Stage1DecoupledD3,
     Stage1MultiScaleDecoupledD3MS,
     Stage1MultiScaleDecoupledD3MSIoU,
+    Stage1ScaleGatedDecoupledD3MS,
 )
 from src.models.stage1_iou_loss import Stage1DedicatedIoULoss, Stage1IoUAwareLoss
 from src.train_stage1 import build_stage1_model_and_loss, run_stage1_training
@@ -95,7 +97,11 @@ def test_decoupled_head_replicate_padding_and_detached_box_geom() -> None:
 
 
 def test_build_stage1_model_supports_d3_variants() -> None:
-    for arch, cls_t in (("d3_decoupled", Stage1DecoupledD3), ("d3_multiscale", Stage1MultiScaleDecoupledD3MS)):
+    for arch, cls_t in (
+        ("d3_decoupled", Stage1DecoupledD3),
+        ("d3_multiscale", Stage1MultiScaleDecoupledD3MS),
+        ("d3_scale_gated", Stage1ScaleGatedDecoupledD3MS),
+    ):
         m_iou, c_iou = build_stage1_model_and_loss(arch, "iou_aware")
         assert isinstance(m_iou, cls_t)
         assert isinstance(c_iou, Stage1IoUAwareLoss)
@@ -109,6 +115,8 @@ def test_build_stage1_model_supports_d3_variants() -> None:
         build_stage1_model_and_loss("d3_multiscale_iou", "iou_aware")
     with pytest.raises(ValueError, match="d3_multiscale_iou"):
         build_stage1_model_and_loss("d3_multiscale", "iou_branch")
+    with pytest.raises(ValueError, match="d3_multiscale_iou"):
+        build_stage1_model_and_loss("d3_scale_gated", "iou_branch")
 
 
 def test_stage1_d3ms_iou_shape_decode_and_dedicated_iou_loss() -> None:
@@ -152,12 +160,61 @@ def test_stage1_d3ms_iou_shape_decode_and_dedicated_iou_loss() -> None:
     assert crit(torch.zeros(1, 6, 4, 4), [torch.empty(0, 5)]).isfinite()
 
 
+def test_stage1_scale_gated_d3ms_params_gates_grads_and_budget() -> None:
+    base = Stage1MultiScaleDecoupledD3MS()
+    model = Stage1ScaleGatedDecoupledD3MS()
+    model.eval()
+
+    # Đúng +9,608 params so với D3-MS (`4 * 2,402`) và nằm trọn trong STAGE1_BUDGET
+    assert count_parameters(model)["total_params"] == count_parameters(base)["total_params"] + 9608
+    flops_info = compute_flops(model, input_shape=(1, 3, 416, 416))
+    assert flops_info["gflops"] <= STAGE1_BUDGET["max_gflops"]
+    assert measure_model_size_mb(model) <= STAGE1_BUDGET["max_size_mb"]
+
+    for blk, expected_wide in (
+        (model.reg_stem[0], 2),
+        (model.reg_stem[1], 3),
+        (model.obj_conv1, 2),
+        (model.obj_conv2, 3),
+    ):
+        assert isinstance(blk, ScaleGatedDualScaleConvBNSiLUReplicate)
+        assert blk.conv_local.dilation == (1, 1)
+        assert blk.conv_wide.dilation == (expected_wide, expected_wide)
+
+    # Cổng khởi tạo tại ~1.0 và luôn bảo toàn g_local + g_wide == 2.0
+    feat = torch.randn(2, 96, 26, 26)
+    gates = model.reg_stem[0].compute_scale_gate(feat)
+    assert gates.shape == (2, 2, 26, 26)
+    assert torch.allclose(gates.sum(dim=1), torch.full((2, 26, 26), 2.0), atol=1e-5)
+    assert gates.mean().item() == pytest.approx(1.0, abs=0.05)
+
+    # Kiểm tra đầu ra 5 kênh & tách gradient obj/reg + dòng gradient qua cổng
+    with torch.no_grad():
+        out_zero = model(torch.zeros(2, 3, 416, 416))
+    assert out_zero.shape == (2, 5, 26, 26) and torch.isfinite(out_zero).all()
+    assert 0.005 <= torch.sigmoid(out_zero[:, 0]).mean().item() <= 0.02
+
+    x = torch.randn(2, 3, 128, 128)
+    out = model(x)
+    out[:, 0].sum().backward()
+    assert model.obj_out.weight.grad is not None and model.obj_out.weight.grad.abs().sum() > 0
+    assert model.reg_out.weight.grad is None or model.reg_out.weight.grad.abs().sum() == 0
+
+    model.zero_grad(set_to_none=True)
+    loss = Stage1IoUAwareLoss()(model(torch.randn(2, 3, 416, 416)), [torch.tensor([[0.0, 0.5, 0.5, 0.25, 0.25]]), torch.empty(0, 5)])
+    loss.backward()
+    assert loss.isfinite()
+    for blk in (model.reg_stem[0], model.reg_stem[1], model.obj_conv1, model.obj_conv2):
+        assert blk.scale_gate[-1].weight.grad is not None and blk.scale_gate[-1].weight.grad.abs().sum() > 0
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Cần MPS trên macOS")
 @pytest.mark.parametrize(
     ("cls_t", "crit_t"),
     [
         (Stage1DecoupledD3, Stage1IoUAwareLoss),
         (Stage1MultiScaleDecoupledD3MS, Stage1IoUAwareLoss),
+        (Stage1ScaleGatedDecoupledD3MS, Stage1IoUAwareLoss),
         (Stage1MultiScaleDecoupledD3MSIoU, Stage1DedicatedIoULoss),
     ],
 )
@@ -172,7 +229,12 @@ def test_stage1_d3_variants_mps_forward_backward(cls_t, crit_t) -> None:
 
 @pytest.mark.parametrize(
     ("arch", "loss_type"),
-    [("d3_decoupled", "iou_aware"), ("d3_multiscale", "iou_aware"), ("d3_multiscale_iou", "iou_branch")],
+    [
+        ("d3_decoupled", "iou_aware"),
+        ("d3_multiscale", "iou_aware"),
+        ("d3_scale_gated", "iou_aware"),
+        ("d3_multiscale_iou", "iou_branch"),
+    ],
 )
 def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str, loss_type: str) -> None:
     manifest = Path("data/stage1/manifest.json")
@@ -181,7 +243,7 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
     ckpt_path = tmp_path / f"{arch}_smoke.pt"
     summary = run_stage1_training(
         manifest_path=manifest,
-        run_id="S1-07-smoke",
+        run_id="S1-08-smoke",
         arch=arch,
         loss_type=loss_type,
         augment="pool",
@@ -202,7 +264,7 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
         checkpoint_path=ckpt_path,
         manifest_path=manifest,
         out_dir=audit_dir,
-        run_id="S1-07-smoke",
+        run_id="S1-08-smoke",
         device_pref="cpu",
         max_batches=1,
         roi_target=4.01,
@@ -222,4 +284,6 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
     assert "XLarge_ge160_recall" in diag
     if arch == "d3_multiscale_iou":
         assert diag["E1_pred_iou_branch_pearson_r"] is not None
+    if arch == "d3_scale_gated":
+        assert diag["scale_gate_wide_mean_by_bucket"] is not None
     assert diag_json.is_file()
