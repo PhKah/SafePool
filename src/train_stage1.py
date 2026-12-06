@@ -47,8 +47,7 @@ from src.models.stage1_baseline import (
     decode_stage1_outputs,
 )
 from src.models.stage1_decoupled import (
-    Stage1DecoupledD3,
-    Stage1MultiScaleDecoupledD3MS,
+    DECOUPLED_ARCH_REGISTRY,
     Stage1MultiScaleDecoupledD3MSIoU,
 )
 from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
@@ -236,8 +235,16 @@ def _build_stage1_loader(
     )
 
 
+_ONE_HEAD_5CH_ARCHS = {
+    "d1": Stage1BaselineD1,
+    "d3_decoupled": DECOUPLED_ARCH_REGISTRY["d3_decoupled"],
+    "d3_multiscale": DECOUPLED_ARCH_REGISTRY["d3_multiscale"],
+    "d3_scale_gated": DECOUPLED_ARCH_REGISTRY["d3_scale_gated"],
+}
+
+
 def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -> tuple[nn.Module, nn.Module]:
-    """Khởi tạo kiến trúc Stage 1 (`d1`, `d3_decoupled`, `d3_multiscale`, `d3_multiscale_iou` hoặc `d2_fpn`) và hàm Loss."""
+    """Khởi tạo kiến trúc Stage 1 (`d1`, `d2_fpn`, `d3_*`) và hàm Loss."""
     if loss_type == "iou_branch":
         if arch != "d3_multiscale_iou":
             raise ValueError("Loss iou_branch yêu cầu kiến trúc 6 kênh --arch d3_multiscale_iou.")
@@ -245,25 +252,20 @@ def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -
     if arch == "d3_multiscale_iou":
         raise ValueError("Kiến trúc d3_multiscale_iou xuất 6 kênh nên phải dùng --loss-type iou_branch.")
     if loss_type == "iou_aware":
-        if arch == "d1":
-            return Stage1BaselineD1(), Stage1IoUAwareLoss()
-        if arch == "d3_decoupled":
-            return Stage1DecoupledD3(), Stage1IoUAwareLoss()
-        if arch == "d3_multiscale":
-            return Stage1MultiScaleDecoupledD3MS(), Stage1IoUAwareLoss()
-        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head 5 kênh (D1 / D3-Decoupled / D3-MultiScale).")
+        if arch in _ONE_HEAD_5CH_ARCHS:
+            return _ONE_HEAD_5CH_ARCHS[arch](), Stage1IoUAwareLoss()
+        raise ValueError(
+            "Loss iou_aware chỉ hỗ trợ kiến trúc một head 5 kênh (D1 / D3-Decoupled / D3-MultiScale / D3-ScaleGated)."
+        )
     if loss_type != "baseline":
         raise ValueError(f"loss_type không hợp lệ: {loss_type}")
-    if arch == "d1":
-        return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
-    if arch == "d3_decoupled":
-        return Stage1DecoupledD3(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
-    if arch == "d3_multiscale":
-        return Stage1MultiScaleDecoupledD3MS(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch in _ONE_HEAD_5CH_ARCHS:
+        return _ONE_HEAD_5CH_ARCHS[arch](), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d2_fpn":
         return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
     raise ValueError(
-        f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1', 'd2_fpn', 'd3_decoupled', 'd3_multiscale' hoặc 'd3_multiscale_iou'."
+        "Kiến trúc arch không hợp lệ: "
+        f"{arch}. Chọn 'd1', 'd2_fpn', 'd3_decoupled', 'd3_multiscale', 'd3_scale_gated' hoặc 'd3_multiscale_iou'."
     )
 
 
@@ -566,9 +568,14 @@ def run_stage1_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3 / D3-MS / D3-MS-IoU)")
+    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3 variants)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn", "d3_decoupled", "d3_multiscale", "d3_multiscale_iou"], default="d1")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        choices=["d1", "d2_fpn", "d3_decoupled", "d3_multiscale", "d3_scale_gated", "d3_multiscale_iou"],
+        default="d1",
+    )
     parser.add_argument("--loss-type", choices=["baseline", "iou_aware", "iou_branch"], default="baseline")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
