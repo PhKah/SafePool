@@ -156,18 +156,22 @@ class Stage1DecoupledD3(nn.Module):
             self.reg_out.bias[0:2].fill_(0.0)
             self.reg_out.bias[2:4].fill_(-1.4)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         c3 = self.stem_c3(x)
         c4 = self.stage_c4(c3)
         fused = torch.cat((self.c4_proj(c4), self.c3_down(c3)), dim=1)
 
-        raw_box = self.reg_out(self.reg_stem(fused))
+        reg_feat = self.reg_stem(fused)
+        raw_box = self.reg_out(reg_feat)
         box_geom = torch.sigmoid(raw_box.detach())
 
         obj_feat = self.obj_conv1(fused)
         obj_feat = self.obj_conv2(torch.cat((obj_feat, box_geom), dim=1))
         obj_logit = self.obj_out(obj_feat)
+        return obj_logit, raw_box, reg_feat
 
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        obj_logit, raw_box, _ = self._forward_features(x)
         return torch.cat((obj_logit, raw_box), dim=1)
 
 
@@ -201,3 +205,36 @@ class Stage1MultiScaleDecoupledD3MS(Stage1DecoupledD3):
         self.obj_conv2 = DualScaleConvBNSiLUReplicate(head_channels + 4, head_channels, wide_dilation=3)
 
         self._init_weights(prior_prob=prior_prob)
+
+
+class Stage1MultiScaleDecoupledD3MSIoU(Stage1MultiScaleDecoupledD3MS):
+    """
+    S1-07 (`D3-MS-IoU`, PA 1): Kế thừa `Stage1MultiScaleDecoupledD3MS` và gắn thêm 1 lớp `iou_out (1×1: 96→1)`
+    độc lập trên `reg_feat`, xuất tensor `[B, 6, H/16, W/16]` (`[obj_logit, raw_tx, raw_ty, raw_tw, raw_th, iou_logit]`).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        c3_skip_channels: int = 48,
+        c4_proj_channels: int = 112,
+        head_channels: int = 96,
+        prior_prob: float = 0.01,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            c3_skip_channels=c3_skip_channels,
+            c4_proj_channels=c4_proj_channels,
+            head_channels=head_channels,
+            prior_prob=prior_prob,
+        )
+        self.iou_out = nn.Conv2d(head_channels, 1, kernel_size=1, stride=1, padding=0, bias=True)
+        nn.init.normal_(self.iou_out.weight, mean=0.0, std=0.01)
+        assert self.iou_out.bias is not None
+        with torch.no_grad():
+            self.iou_out.bias.zero_()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        obj_logit, raw_box, reg_feat = self._forward_features(x)
+        iou_logit = self.iou_out(reg_feat)
+        return torch.cat((obj_logit, raw_box, iou_logit), dim=1)
