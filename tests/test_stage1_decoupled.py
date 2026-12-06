@@ -8,8 +8,13 @@ import torch
 
 from scripts.audit_stage1_baseline import run_stage1_audit
 from scripts.diagnose_stage1_errors import run_stage1_mechanism_diagnosis
-from src.models.stage1_decoupled import Stage1DecoupledD3, Stage1MultiScaleDecoupledD3MS
-from src.models.stage1_iou_loss import Stage1IoUAwareLoss
+from src.models.stage1_baseline import _decode_single_grid
+from src.models.stage1_decoupled import (
+    Stage1DecoupledD3,
+    Stage1MultiScaleDecoupledD3MS,
+    Stage1MultiScaleDecoupledD3MSIoU,
+)
+from src.models.stage1_iou_loss import Stage1DedicatedIoULoss, Stage1IoUAwareLoss
 from src.train_stage1 import build_stage1_model_and_loss, run_stage1_training
 from src.utils.edge_profiler import STAGE1_BUDGET, compute_flops, count_parameters, measure_model_size_mb
 
@@ -97,29 +102,88 @@ def test_build_stage1_model_supports_d3_variants() -> None:
         m_base, _ = build_stage1_model_and_loss(arch, "baseline")
         assert isinstance(m_base, cls_t)
 
+    m_br, c_br = build_stage1_model_and_loss("d3_multiscale_iou", "iou_branch")
+    assert isinstance(m_br, Stage1MultiScaleDecoupledD3MSIoU)
+    assert isinstance(c_br, Stage1DedicatedIoULoss)
+    with pytest.raises(ValueError, match="iou_branch"):
+        build_stage1_model_and_loss("d3_multiscale_iou", "iou_aware")
+    with pytest.raises(ValueError, match="d3_multiscale_iou"):
+        build_stage1_model_and_loss("d3_multiscale", "iou_branch")
+
+
+def test_stage1_d3ms_iou_shape_decode_and_dedicated_iou_loss() -> None:
+    base = Stage1MultiScaleDecoupledD3MS()
+    model = Stage1MultiScaleDecoupledD3MSIoU()
+    model.eval()
+
+    # Đúng +97 params so với D3-MS và nằm trọn trong STAGE1_BUDGET
+    assert count_parameters(model)["total_params"] == count_parameters(base)["total_params"] + 97
+    flops_info = compute_flops(model, input_shape=(1, 3, 416, 416))
+    assert flops_info["gflops"] <= STAGE1_BUDGET["max_gflops"]
+    assert measure_model_size_mb(model) <= STAGE1_BUDGET["max_size_mb"]
+
+    with torch.no_grad():
+        out = model(torch.zeros(2, 3, 416, 416))
+    assert out.shape == (2, 6, 26, 26) and torch.isfinite(out).all()
+    assert 0.005 <= torch.sigmoid(out[:, 0]).mean().item() <= 0.02
+    assert torch.sigmoid(out[:, 5]).mean().item() == pytest.approx(0.50, abs=1e-2)
+
+    # Giải mã 6 kênh nhân P(person) * E[IoU | person]
+    raw6 = torch.zeros(1, 6, 4, 4)
+    raw6[0, 0, 1, 2] = torch.logit(torch.tensor(0.8))
+    raw6[0, 5, 1, 2] = torch.logit(torch.tensor(0.75))
+    _, scores = _decode_single_grid(raw6, center_scale=2.0)
+    assert scores[0, 6].item() == pytest.approx(0.60, abs=1e-5)
+
+    # Kênh IoU CHỈ nhận gradient ở các ô dương, các ô nền có gradient bằng 0 tuyệt đối
+    preds = torch.zeros(1, 6, 4, 4, requires_grad=True)
+    gt = torch.tensor([[0.0, 0.375, 0.375, 0.25, 0.25]])
+    crit = Stage1DedicatedIoULoss(grid_size=4)
+    loss = crit(preds, [gt])
+    loss.backward()
+    assert loss.isfinite() and preds.grad.isfinite().all()
+    iou_grad = preds.grad[0, 5]
+    assert iou_grad[1, 1].abs().item() > 0
+    neg_mask = torch.ones((4, 4), dtype=torch.bool)
+    neg_mask[1, 1] = False
+    assert iou_grad[neg_mask].abs().sum().item() == 0.0
+
+    # Batch rỗng không sinh NaN
+    assert crit(torch.zeros(1, 6, 4, 4), [torch.empty(0, 5)]).isfinite()
+
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Cần MPS trên macOS")
-@pytest.mark.parametrize("cls_t", [Stage1DecoupledD3, Stage1MultiScaleDecoupledD3MS])
-def test_stage1_d3_variants_mps_forward_backward(cls_t) -> None:
+@pytest.mark.parametrize(
+    ("cls_t", "crit_t"),
+    [
+        (Stage1DecoupledD3, Stage1IoUAwareLoss),
+        (Stage1MultiScaleDecoupledD3MS, Stage1IoUAwareLoss),
+        (Stage1MultiScaleDecoupledD3MSIoU, Stage1DedicatedIoULoss),
+    ],
+)
+def test_stage1_d3_variants_mps_forward_backward(cls_t, crit_t) -> None:
     model = cls_t().to("mps")
     x = torch.randn(2, 3, 416, 416, device="mps")
     preds = model(x)
-    loss = Stage1IoUAwareLoss()(preds, [torch.tensor([[0.0, 0.4, 0.6, 0.2, 0.3]]), torch.empty(0, 5)])
+    loss = crit_t()(preds, [torch.tensor([[0.0, 0.4, 0.6, 0.2, 0.3]]), torch.empty(0, 5)])
     loss.backward()
     assert loss.isfinite().item()
 
 
-@pytest.mark.parametrize("arch", ["d3_decoupled", "d3_multiscale"])
-def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str) -> None:
+@pytest.mark.parametrize(
+    ("arch", "loss_type"),
+    [("d3_decoupled", "iou_aware"), ("d3_multiscale", "iou_aware"), ("d3_multiscale_iou", "iou_branch")],
+)
+def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str, loss_type: str) -> None:
     manifest = Path("data/stage1/manifest.json")
     if not manifest.is_file():
         pytest.skip("Chưa sinh data/stage1/manifest.json")
     ckpt_path = tmp_path / f"{arch}_smoke.pt"
     summary = run_stage1_training(
         manifest_path=manifest,
-        run_id="S1-06-smoke",
+        run_id="S1-07-smoke",
         arch=arch,
-        loss_type="iou_aware",
+        loss_type=loss_type,
         augment="pool",
         epochs=1,
         batch_size=2,
@@ -130,6 +194,7 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
         max_batches=1,
     )
     assert summary["arch"] == arch
+    assert summary["loss_type"] == loss_type
     assert summary["center_scale"] == 2.0
 
     audit_dir = tmp_path / "audit"
@@ -137,10 +202,10 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
         checkpoint_path=ckpt_path,
         manifest_path=manifest,
         out_dir=audit_dir,
-        run_id="S1-06-smoke",
+        run_id="S1-07-smoke",
         device_pref="cpu",
         max_batches=1,
-        roi_target=4.06,
+        roi_target=4.01,
     )
     assert report["arch"] == arch
     assert report["edge_profile"]["within_budget"] is True
@@ -155,4 +220,6 @@ def test_s1_d3_variants_train_audit_and_diagnose_smoke(tmp_path: Path, arch: str
     )
     assert diag["arch"] == arch
     assert "XLarge_ge160_recall" in diag
+    if arch == "d3_multiscale_iou":
+        assert diag["E1_pred_iou_branch_pearson_r"] is not None
     assert diag_json.is_file()

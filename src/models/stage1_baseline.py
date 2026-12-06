@@ -332,12 +332,15 @@ def decode_center_offsets(probabilities: torch.Tensor, center_scale: float = 1.0
 def _decode_single_grid(
     preds: torch.Tensor, center_scale: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Giải mã vector hóa 1 tensor lưới `[B, 5, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
-    bs, _, grid_h, grid_w = preds.shape
+    """Giải mã vector hóa 1 tensor lưới `[B, 5|6, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
+    bs, channels, grid_h, grid_w = preds.shape
     device = preds.device
     dtype = preds.dtype
 
     scores_all = torch.sigmoid(preds[:, 0])        # [B, H, W]
+    if channels >= 6:
+        # S1-07 (Dedicated IoU Branch): P(person) * E[IoU | person]
+        scores_all = scores_all * torch.sigmoid(preds[:, 5])
     box_sig = torch.sigmoid(preds[:, 1:5])         # [B, 4, H, W]
 
     gy, gx = torch.meshgrid(

@@ -72,6 +72,8 @@ def _cell_boxes_to_xyxy(boxes: torch.Tensor, rows: torch.Tensor, cols: torch.Ten
 
 
 class Stage1IoUAwareLoss(nn.Module):
+    _expected_channels: int = 5
+
     def __init__(
         self, grid_size: int = 26, pos_weight: float = 6.0, box_loss_weight: float = 5.0,
         min_soft_target: float = 0.20, center_scale: float = 2.0,
@@ -83,25 +85,75 @@ class Stage1IoUAwareLoss(nn.Module):
         self.min_soft_target = min_soft_target
         self.center_scale = center_scale
 
-    def forward(self, preds: torch.Tensor, targets: Sequence[torch.Tensor]) -> torch.Tensor:
-        if preds.shape != (len(targets), 5, self.grid_size, self.grid_size):
-            raise ValueError("S1-04 yêu cầu tensor [B, 5, grid_size, grid_size] và B target.")
+    def _forward_components(
+        self, preds: torch.Tensor, targets: Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        if preds.shape != (len(targets), self._expected_channels, self.grid_size, self.grid_size):
+            raise ValueError(f"Yêu cầu tensor [B, {self._expected_channels}, {self.grid_size}, {self.grid_size}] và B target.")
         indices, target_boxes = assign_symmetric_targets(targets, self.grid_size, self.center_scale)
-        logits = preds[:, 0]
-        objectness = torch.zeros_like(logits)
-        regression = preds[:, 1:].sum() * 0.0
+        regression = preds[:, 1:5].sum() * 0.0
+        iou: torch.Tensor | None = None
+        pos_idx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if len(indices):
             batch, rows, cols = indices.to(device=preds.device).unbind(1)
             target_boxes = target_boxes.to(device=preds.device, dtype=preds.dtype)
-            probabilities = preds.permute(0, 2, 3, 1)[batch, rows, cols, 1:].sigmoid()
+            probabilities = preds[:, 1:5].permute(0, 2, 3, 1)[batch, rows, cols].sigmoid()
             boxes = torch.cat((decode_center_offsets(probabilities[:, :2], self.center_scale),
                                probabilities[:, 2:].clamp_min(1e-4)), dim=1)
             predicted_xyxy = _cell_boxes_to_xyxy(boxes, rows, cols, self.grid_size)
             target_xyxy = _cell_boxes_to_xyxy(target_boxes, rows, cols, self.grid_size)
             iou, ciou = complete_box_iou_paired(predicted_xyxy, target_xyxy)
-            objectness[batch, rows, cols] = iou.detach().clamp(0.0, 1.0).sqrt().clamp_min(self.min_soft_target)
             regression = F.smooth_l1_loss(boxes, target_boxes, beta=0.1) + (1.0 - ciou).mean()
+            pos_idx = (batch, rows, cols)
+        return preds[:, 0], regression, iou, pos_idx
+
+    def forward(self, preds: torch.Tensor, targets: Sequence[torch.Tensor]) -> torch.Tensor:
+        logits, regression, iou, pos_idx = self._forward_components(preds, targets)
+        objectness = torch.zeros_like(logits)
+        if pos_idx is not None and iou is not None:
+            batch, rows, cols = pos_idx
+            objectness[batch, rows, cols] = iou.detach().clamp(0.0, 1.0).sqrt().clamp_min(self.min_soft_target)
         obj_loss = F.binary_cross_entropy_with_logits(
             logits, objectness, pos_weight=logits.new_tensor(self.pos_weight),
         )
         return obj_loss + self.box_loss_weight * regression
+
+
+class Stage1DedicatedIoULoss(Stage1IoUAwareLoss):
+    """
+    S1-07 (PA 1): Tách nhãn `obj_logit` học nhị phân sạch `P(person)` (0/1 với `pos_weight=6.0`),
+    còn kênh `iou_logit` (`preds[:, 5]`) CHỈ huấn luyện trên tập ô dương với target `iou.detach()`
+    không `pos_weight` để học chính xác `E[IoU | person]` thay vì bị 670 ô nền kéo lệch.
+    """
+
+    _expected_channels: int = 6
+
+    def __init__(
+        self, grid_size: int = 26, pos_weight: float = 6.0, box_loss_weight: float = 5.0,
+        iou_loss_weight: float = 2.0, center_scale: float = 2.0,
+    ) -> None:
+        super().__init__(
+            grid_size=grid_size,
+            pos_weight=pos_weight,
+            box_loss_weight=box_loss_weight,
+            min_soft_target=1.0,
+            center_scale=center_scale,
+        )
+        self.iou_loss_weight = iou_loss_weight
+
+    def forward(self, preds: torch.Tensor, targets: Sequence[torch.Tensor]) -> torch.Tensor:
+        logits, regression, iou, pos_idx = self._forward_components(preds, targets)
+        objectness = torch.zeros_like(logits)
+        iou_logits = preds[:, 5]
+        if pos_idx is not None and iou is not None:
+            batch, rows, cols = pos_idx
+            objectness[batch, rows, cols] = 1.0
+            iou_loss = F.binary_cross_entropy_with_logits(
+                iou_logits[batch, rows, cols], iou.detach().clamp(0.0, 1.0),
+            )
+        else:
+            iou_loss = iou_logits.sum() * 0.0
+        obj_loss = F.binary_cross_entropy_with_logits(
+            logits, objectness, pos_weight=logits.new_tensor(self.pos_weight),
+        )
+        return obj_loss + self.box_loss_weight * regression + self.iou_loss_weight * iou_loss
