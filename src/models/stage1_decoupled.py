@@ -202,9 +202,9 @@ class Stage1DecoupledD3(nn.Module):
             self.reg_out.bias[0:2].fill_(0.0)
             self.reg_out.bias[2:4].fill_(-1.4)
 
-    def _forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        c3 = self.stem_c3(x)
-        c4 = self.stage_c4(c3)
+    def _forward_p4_from_c3_c4(
+        self, c3: torch.Tensor, c4: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         fused = torch.cat((self.c4_proj(c4), self.c3_down(c3)), dim=1)
 
         reg_feat = self.reg_stem(fused)
@@ -215,6 +215,11 @@ class Stage1DecoupledD3(nn.Module):
         obj_feat = self.obj_conv2(torch.cat((obj_feat, box_geom), dim=1))
         obj_logit = self.obj_out(obj_feat)
         return obj_logit, raw_box, reg_feat
+
+    def _forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        c3 = self.stem_c3(x)
+        c4 = self.stage_c4(c3)
+        return self._forward_p4_from_c3_c4(c3, c4)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         obj_logit, raw_box, _ = self._forward_features(x)
