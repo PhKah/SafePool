@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from src.models.stage1_baseline import ConvBNSiLU, generalized_box_iou_paired
+from src.models.stage1_decoupled import ConvBNSiLUReplicate, Stage1MultiScaleDecoupledD3MS
 
 
 class Stage1FPND2(nn.Module):
@@ -104,6 +105,74 @@ class Stage1FPND2(nn.Module):
         p3_feat = self.head_p3_refine(p3_in)      # [B, fpn_c, 52, 52]
         out_p3 = self.head_p3_out(p3_feat)        # [B, 5, 52, 52]
 
+        return out_p3, out_p4
+
+
+class Stage1FPNIoUD3(Stage1MultiScaleDecoupledD3MS):
+    """
+    S1-09 (PA 3 — 2-Head Lightweight FPN + Decoupled DualScale `P4` & Compact `P3`):
+      - `P4 (26×26, stride 16 px)`: Giữ nguyên 100% nhánh `96ch` `DualScale` của `S1-06` cho người vừa/lớn.
+      - `P3 (52×52, stride 8 px)`: Cổ Top-Down `lat_c3(32) + up(lat_p4(32))` + Head tách đôi gọn `48ch` (`d=1 replicate`).
+    Đầu ra: Tuple `(out_p3 [B, 5, 52, 52], out_p4 [B, 5, 26, 26])`.
+    """
+
+    strides: Tuple[int, int] = (8, 16)
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        c3_skip_channels: int = 48,
+        c4_proj_channels: int = 112,
+        head_channels: int = 96,
+        p3_lat_channels: int = 32,
+        p3_head_channels: int = 48,
+        prior_prob: float = 0.01,
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            c3_skip_channels=c3_skip_channels,
+            c4_proj_channels=c4_proj_channels,
+            head_channels=head_channels,
+            prior_prob=prior_prob,
+        )
+        p3_fused_channels = p3_lat_channels * 2
+        self.lat_c3 = ConvBNSiLU(128, p3_lat_channels, kernel_size=1, stride=1, padding=0)
+        self.lat_p4 = ConvBNSiLU(160, p3_lat_channels, kernel_size=1, stride=1, padding=0)
+
+        self.p3_reg_conv = ConvBNSiLUReplicate(p3_fused_channels, p3_head_channels, kernel_size=3, stride=1, padding=1)
+        self.p3_reg_out = nn.Conv2d(p3_head_channels, 4, kernel_size=1, stride=1, padding=0, bias=True)
+        self.p3_obj_conv = ConvBNSiLUReplicate(p3_fused_channels + 4, p3_head_channels, kernel_size=3, stride=1, padding=1)
+        self.p3_obj_out = nn.Conv2d(p3_head_channels, 1, kernel_size=1, stride=1, padding=0, bias=True)
+
+        self._init_weights(prior_prob=prior_prob)
+
+    def _init_weights(self, prior_prob: float = 0.01) -> None:
+        super()._init_weights(prior_prob=prior_prob)
+        if not hasattr(self, "p3_reg_out"):
+            return
+        bias_obj = -math.log((1.0 - prior_prob) / prior_prob)
+        with torch.no_grad():
+            self.reg_out.bias[2:4].fill_(-1.2)
+            nn.init.normal_(self.p3_reg_out.weight, mean=0.0, std=0.01)
+            nn.init.normal_(self.p3_obj_out.weight, mean=0.0, std=0.01)
+            assert self.p3_reg_out.bias is not None and self.p3_obj_out.bias is not None
+            self.p3_obj_out.bias.fill_(bias_obj)
+            self.p3_reg_out.bias[0:2].fill_(0.0)
+            self.p3_reg_out.bias[2:4].fill_(-2.2)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        c3 = self.stem_c3(x)
+        c4 = self.stage_c4(c3)
+
+        p4_obj, p4_box, _ = self._forward_p4_from_c3_c4(c3, c4)
+        out_p4 = torch.cat((p4_obj, p4_box), dim=1)
+
+        p4_up = F.interpolate(self.lat_p4(c4), size=c3.shape[-2:], mode="nearest")
+        p3_fused = torch.cat((self.lat_c3(c3), p4_up), dim=1)
+        p3_box = self.p3_reg_out(self.p3_reg_conv(p3_fused))
+        p3_geom = torch.sigmoid(p3_box.detach())
+        p3_obj = self.p3_obj_out(self.p3_obj_conv(torch.cat((p3_fused, p3_geom), dim=1)))
+        out_p3 = torch.cat((p3_obj, p3_box), dim=1)
         return out_p3, out_p4
 
 
