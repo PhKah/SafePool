@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -40,8 +41,8 @@ from src.datasets.stage1_dataset import DEFAULT_MANIFEST_PATH, Stage1Dataset, st
 from src.engine.trainer import get_device, move_to_device, set_seed
 from src.metrics import CLASS_NAMES, box_iou_xyxy, detection_metrics
 from src.models.stage1_baseline import Stage1BaselineD1, decode_stage1_outputs
-from src.models.stage1_decoupled import Stage1DecoupledD3
-from src.models.stage1_fpn import Stage1FPND2
+from src.models.stage1_decoupled import DECOUPLED_ARCH_REGISTRY
+from src.models.stage1_fpn import Stage1FPND2, Stage1FPNIoUD3
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_stage1_slicing_metrics,
@@ -292,6 +293,7 @@ def run_stage1_audit(
     device_pref: str = "auto",
     roi_target: float | None = None,
     max_batches: int | None = None,
+    p3_logit_shift: float | None = None,
 ) -> Dict[str, object]:
     set_seed(seed)
     device = get_device(device_pref)
@@ -300,13 +302,24 @@ def run_stage1_audit(
     config = ckpt.get("config", {})
     resolved_arch = config.get("arch", "d1") if arch == "auto" else arch
     loss_type = config.get("loss_type", "baseline")
-    center_scale = float(config.get("center_scale", 2.0 if loss_type == "iou_aware" else 1.0))
+    center_scale = float(config.get("center_scale", 2.0 if loss_type in {"iou_aware", "iou_branch", "fpn_iou_aware"} else 1.0))
+    cfg_shifts = config.get("scale_logit_shifts")
+    if p3_logit_shift is not None:
+        scale_logit_shifts: tuple[float, ...] | None = (float(p3_logit_shift), 0.0)
+    elif cfg_shifts is not None:
+        scale_logit_shifts = tuple(float(v) for v in cfg_shifts)
+    elif loss_type == "fpn_iou_aware":
+        scale_logit_shifts = (math.log(12.0 / 6.0), 0.0)
+    else:
+        scale_logit_shifts = None
     if resolved_arch == "d1":
         model: torch.nn.Module = Stage1BaselineD1().to(device)
-    elif resolved_arch == "d3_decoupled":
-        model = Stage1DecoupledD3().to(device)
     elif resolved_arch == "d2_fpn":
         model = Stage1FPND2().to(device)
+    elif resolved_arch == "d2_fpn_iou":
+        model = Stage1FPNIoUD3().to(device)
+    elif resolved_arch in DECOUPLED_ARCH_REGISTRY:
+        model = DECOUPLED_ARCH_REGISTRY[resolved_arch]().to(device)
     else:
         raise ValueError(f"arch không hợp lệ: {resolved_arch}")
     model.load_state_dict(ckpt["model_state_dict"])
@@ -328,11 +341,13 @@ def run_stage1_audit(
             preds_raw = model(move_to_device(imgs, device))
             preds_nms.extend(
                 decode_stage1_outputs(preds_raw, score_thr=0.05, nms_iou_thr=0.5, top_k=100,
-                                      max_detections=30, nms_type="nms", center_scale=center_scale)
+                                      max_detections=30, nms_type="nms", center_scale=center_scale,
+                                      scale_logit_shifts=scale_logit_shifts)
             )
             preds_soft.extend(
                 decode_stage1_outputs(preds_raw, score_thr=0.05, soft_nms_sigma=0.5, top_k=100,
-                                      max_detections=30, nms_type="soft_nms", center_scale=center_scale)
+                                      max_detections=30, nms_type="soft_nms", center_scale=center_scale,
+                                      scale_logit_shifts=scale_logit_shifts)
             )
             gt_xyxy_list.extend(targets_yolo_to_xyxy(tgts))
 
@@ -348,6 +363,7 @@ def run_stage1_audit(
         device=device,
         postprocess_fn=lambda out: decode_stage1_outputs(
             out, score_thr=score_thr, nms_type="nms", center_scale=center_scale,
+            scale_logit_shifts=scale_logit_shifts,
         ),
         warmup=10,
         runs=40,
@@ -371,6 +387,7 @@ def run_stage1_audit(
         "arch": resolved_arch,
         "loss_type": loss_type,
         "center_scale": center_scale,
+        "scale_logit_shifts": [round(s, 6) for s in scale_logit_shifts] if scale_logit_shifts is not None else None,
         "limited_run": max_batches is not None,
         "split": "valid (clean Group Split — 0% test touched)",
         "seed": seed,
@@ -440,12 +457,18 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/audit_s1_01"))
     parser.add_argument("--run-id", type=str, default="S1-01")
-    parser.add_argument("--arch", type=str, choices=["auto", "d1", "d2_fpn", "d3_decoupled"], default="auto")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        choices=["auto", "d1", "d2_fpn", "d2_fpn_iou", "d3_decoupled", "d3_multiscale", "d3_scale_gated", "d3_multiscale_iou"],
+        default="auto",
+    )
     parser.add_argument("--score-thr", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--roi-target", type=float, help="Số ROI/ảnh mục tiêu khi so các checkpoint")
     parser.add_argument("--max-batches", type=int, help="Giới hạn số batch valid khi smoke test")
+    parser.add_argument("--p3-logit-shift", type=float, default=None, help="Hiệu chuẩn dịch logit cho P3 (mặc định ln(2) với fpn_iou_aware)")
     args = parser.parse_args()
     if args.roi_target is not None and not (0 <= args.roi_target <= 30):
         parser.error("--roi-target phải nằm trong [0, 30]")
@@ -461,6 +484,7 @@ def main() -> None:
         device_pref=args.device,
         roi_target=args.roi_target,
         max_batches=args.max_batches,
+        p3_logit_shift=args.p3_logit_shift,
     )
 
 

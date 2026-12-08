@@ -46,9 +46,12 @@ from src.models.stage1_baseline import (
     Stage1BaselineLoss,
     decode_stage1_outputs,
 )
-from src.models.stage1_decoupled import Stage1DecoupledD3
-from src.models.stage1_fpn import Stage1FPND2, Stage1FPNLoss
-from src.models.stage1_iou_loss import Stage1IoUAwareLoss
+from src.models.stage1_decoupled import (
+    DECOUPLED_ARCH_REGISTRY,
+    Stage1MultiScaleDecoupledD3MSIoU,
+)
+from src.models.stage1_fpn import Stage1FPND2, Stage1FPNIoUD3, Stage1FPNLoss
+from src.models.stage1_iou_loss import Stage1DedicatedIoULoss, Stage1FPNIoUAwareLoss, Stage1IoUAwareLoss
 from src.utils.edge_profiler import (
     STAGE1_BUDGET,
     compute_small_box_recall,
@@ -232,23 +235,46 @@ def _build_stage1_loader(
     )
 
 
+_ONE_HEAD_5CH_ARCHS = {
+    "d1": Stage1BaselineD1,
+    "d3_decoupled": DECOUPLED_ARCH_REGISTRY["d3_decoupled"],
+    "d3_multiscale": DECOUPLED_ARCH_REGISTRY["d3_multiscale"],
+    "d3_scale_gated": DECOUPLED_ARCH_REGISTRY["d3_scale_gated"],
+}
+
+
 def build_stage1_model_and_loss(arch: str = "d1", loss_type: str = "baseline") -> tuple[nn.Module, nn.Module]:
-    """Khởi tạo kiến trúc Stage 1 (`d1`, `d3_decoupled` 1-Head hoặc `d2_fpn` 2-Head) và hàm Loss tương ứng."""
+    """Khởi tạo kiến trúc Stage 1 (`d1`, `d2_fpn`, `d2_fpn_iou`, `d3_*`) và hàm Loss."""
+    if loss_type == "iou_branch":
+        if arch != "d3_multiscale_iou":
+            raise ValueError("Loss iou_branch yêu cầu kiến trúc 6 kênh --arch d3_multiscale_iou.")
+        return Stage1MultiScaleDecoupledD3MSIoU(), Stage1DedicatedIoULoss()
+    if arch == "d3_multiscale_iou":
+        raise ValueError("Kiến trúc d3_multiscale_iou xuất 6 kênh nên phải dùng --loss-type iou_branch.")
+    if loss_type == "fpn_iou_aware":
+        if arch != "d2_fpn_iou":
+            raise ValueError("Loss fpn_iou_aware yêu cầu kiến trúc 2-Head FPN --arch d2_fpn_iou.")
+        return Stage1FPNIoUD3(), Stage1FPNIoUAwareLoss()
+    if arch == "d2_fpn_iou":
+        if loss_type != "baseline":
+            raise ValueError("Kiến trúc d2_fpn_iou xuất 2-Head nên dùng --loss-type fpn_iou_aware (hoặc baseline).")
+        return Stage1FPNIoUD3(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
     if loss_type == "iou_aware":
-        if arch == "d1":
-            return Stage1BaselineD1(), Stage1IoUAwareLoss()
-        if arch == "d3_decoupled":
-            return Stage1DecoupledD3(), Stage1IoUAwareLoss()
-        raise ValueError("Loss iou_aware chỉ hỗ trợ kiến trúc một head (D1 / D3-Decoupled).")
+        if arch in _ONE_HEAD_5CH_ARCHS:
+            return _ONE_HEAD_5CH_ARCHS[arch](), Stage1IoUAwareLoss()
+        raise ValueError(
+            "Loss iou_aware chỉ hỗ trợ kiến trúc một head 5 kênh (D1 / D3-Decoupled / D3-MultiScale / D3-ScaleGated)."
+        )
     if loss_type != "baseline":
         raise ValueError(f"loss_type không hợp lệ: {loss_type}")
-    if arch == "d1":
-        return Stage1BaselineD1(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
-    if arch == "d3_decoupled":
-        return Stage1DecoupledD3(), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
+    if arch in _ONE_HEAD_5CH_ARCHS:
+        return _ONE_HEAD_5CH_ARCHS[arch](), Stage1BaselineLoss(pos_weight=15.0, box_weight=5.0)
     if arch == "d2_fpn":
         return Stage1FPND2(), Stage1FPNLoss(pos_weight_p3=12.0, pos_weight_p4=15.0, box_weight=5.0)
-    raise ValueError(f"Kiến trúc arch không hợp lệ: {arch}. Chọn 'd1', 'd2_fpn' hoặc 'd3_decoupled'.")
+    raise ValueError(
+        "Kiến trúc arch không hợp lệ: "
+        f"{arch}. Chọn 'd1', 'd2_fpn', 'd2_fpn_iou', 'd3_decoupled', 'd3_multiscale', 'd3_scale_gated' hoặc 'd3_multiscale_iou'."
+    )
 
 
 def _training_amp_dtype(device: torch.device, precision: str) -> Optional[torch.dtype]:
@@ -550,10 +576,15 @@ def run_stage1_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3-Decoupled)")
+    parser = argparse.ArgumentParser(description="Huấn luyện Stage 1 Person Localizer (D1 / D2-FPN / D3 variants)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--arch", type=str, choices=["d1", "d2_fpn", "d3_decoupled"], default="d1")
-    parser.add_argument("--loss-type", choices=["baseline", "iou_aware"], default="baseline")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        choices=["d1", "d2_fpn", "d2_fpn_iou", "d3_decoupled", "d3_multiscale", "d3_scale_gated", "d3_multiscale_iou"],
+        default="d1",
+    )
+    parser.add_argument("--loss-type", choices=["baseline", "iou_aware", "iou_branch", "fpn_iou_aware"], default="baseline")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)

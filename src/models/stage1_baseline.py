@@ -330,14 +330,18 @@ def decode_center_offsets(probabilities: torch.Tensor, center_scale: float = 1.0
 
 
 def _decode_single_grid(
-    preds: torch.Tensor, center_scale: float = 1.0,
+    preds: torch.Tensor, center_scale: float = 1.0, obj_logit_shift: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Giải mã vector hóa 1 tensor lưới `[B, 5, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
-    bs, _, grid_h, grid_w = preds.shape
+    """Giải mã vector hóa 1 tensor lưới `[B, 5|6, H, W]` thành `(boxes_flat [B, H*W, 4], scores_flat [B, H*W])`."""
+    bs, channels, grid_h, grid_w = preds.shape
     device = preds.device
     dtype = preds.dtype
 
-    scores_all = torch.sigmoid(preds[:, 0])        # [B, H, W]
+    obj_logits = preds[:, 0] - obj_logit_shift if obj_logit_shift != 0.0 else preds[:, 0]
+    scores_all = torch.sigmoid(obj_logits)         # [B, H, W]
+    if channels >= 6:
+        # S1-07 (Dedicated IoU Branch): P(person) * E[IoU | person]
+        scores_all = scores_all * torch.sigmoid(preds[:, 5])
     box_sig = torch.sigmoid(preds[:, 1:5])         # [B, 4, H, W]
 
     gy, gx = torch.meshgrid(
@@ -371,6 +375,7 @@ def decode_stage1_outputs(
     nms_type: str = "nms",
     soft_nms_sigma: float = 0.5,
     center_scale: float = 1.0,
+    scale_logit_shifts: Sequence[float] | None = None,
 ) -> List[Dict[str, np.ndarray]]:
     """
     Giải mã 100% vector hóa cho cả mô hình 1-Head (`Tensor [B, 5, H, W]`) lẫn đa-Head FPN
@@ -387,12 +392,16 @@ def decode_stage1_outputs(
     if isinstance(preds, (tuple, list)):
         if len(preds) == 0:
             raise ValueError("Danh sách tensor đầu ra rỗng")
-        decoded_scales = [_decode_single_grid(p, center_scale) for p in preds]
+        if scale_logit_shifts is not None and len(scale_logit_shifts) != len(preds):
+            raise ValueError("scale_logit_shifts phải cùng số lượng với danh sách head đầu ra")
+        shifts = [float(s) for s in scale_logit_shifts] if scale_logit_shifts is not None else [0.0] * len(preds)
+        decoded_scales = [_decode_single_grid(p, center_scale, obj_logit_shift=sh) for p, sh in zip(preds, shifts)]
         boxes_flat = torch.cat([b for b, _ in decoded_scales], dim=1)
         scores_flat = torch.cat([s for _, s in decoded_scales], dim=1)
         bs = boxes_flat.shape[0]
     else:
-        boxes_flat, scores_flat = _decode_single_grid(preds, center_scale)
+        shift = float(scale_logit_shifts[0]) if scale_logit_shifts is not None and len(scale_logit_shifts) > 0 else 0.0
+        boxes_flat, scores_flat = _decode_single_grid(preds, center_scale, obj_logit_shift=shift)
         bs = boxes_flat.shape[0]
 
     # 2. Batched Top-K ngay trên GPU/MPS (1 phép toán SIMD cho cả batch, chỉ truyền <= B*top_k phần tử về CPU)
