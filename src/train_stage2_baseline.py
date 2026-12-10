@@ -23,7 +23,9 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from src.datasets.stage2_dataset import get_stage2_dataloaders
+from torchvision import transforms
+
+from src.datasets.stage2_dataset import class_weights_to_tensor, get_stage2_dataloaders
 from src.engine.trainer import evaluate, get_device, set_seed, train_one_epoch
 from src.models.stage2_baseline import (
     CLASS_NAMES,
@@ -83,10 +85,47 @@ def _speed_for_json(speed: dict) -> dict:
     return {str(batch): stats for batch, stats in speed.items()}
 
 
+def _build_model(args: argparse.Namespace) -> nn.Module:
+    """Build the selected model; keep optional model imports out of baseline startup."""
+    if args.model == "upgraded":
+        try:
+            from src.models.stage2_upgraded import Stage2ResCoordNet
+        except ImportError as exc:
+            raise ImportError(
+                "--model upgraded requires src.models.stage2_upgraded, which is not "
+                "available in this checkout."
+            ) from exc
+        dropout = 0.25 if args.dropout is None else args.dropout
+        return Stage2ResCoordNet(dropout=dropout)
+    dropout = 0.0 if args.dropout is None else args.dropout
+    return Stage2Baseline(dropout=dropout)
+
+
+def _build_train_transform(augment: str, img_size: int = 128):
+    if augment == "none":
+        return None
+    if augment == "water":
+        # Raw data already has vertical flips, so only use horizontal flipping.
+        return transforms.Compose([
+            transforms.Resize((img_size, img_size)),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.20, hue=0.04),
+            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.2))], p=0.2),
+            transforms.ToTensor(),
+            transforms.RandomErasing(p=0.15, scale=(0.02, 0.12)),
+        ])
+    raise ValueError(f"Invalid augmentation mode: {augment}")
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="WP-3.1 / S2-01 Stage2Baseline trên clean Group Split")
     ap.add_argument("--processed-dir", default="data/processed")
     ap.add_argument("--run-id", default="S2-01")
+    ap.add_argument("--model", default="baseline", choices=("baseline", "upgraded"))
+    ap.add_argument("--dropout", type=float, default=None)
+    ap.add_argument("--augment", default="none", choices=("none", "water"))
+    ap.add_argument("--class-weight", default="none", choices=("none", "smoothed"))
+    ap.add_argument("--label-smoothing", type=float, default=0.0)
     ap.add_argument("--out-dir", default=None)
     ap.add_argument(
         "--run-log-dir",
@@ -119,11 +158,22 @@ def run_training(args: argparse.Namespace, loaders: dict | None = None) -> dict:
             img_size=128,
             num_workers=args.num_workers,
             seed=args.seed,
+            train_transform=_build_train_transform(args.augment, img_size=128),
         )
     train_dl, valid_dl = loaders["train"], loaders["valid"]
 
-    model = Stage2Baseline().to(device)
-    criterion = nn.CrossEntropyLoss()
+    model = _build_model(args).to(device)
+    weight_tensor = None
+    weight_meta = None
+    if args.class_weight == "smoothed":
+        counts = getattr(train_dl.dataset, "get_class_counts", lambda: {})()
+        if counts:
+            weight_tensor = class_weights_to_tensor(counts, device=device)
+            weight_meta = [round(float(x), 4) for x in weight_tensor.detach().cpu().tolist()]
+    criterion = nn.CrossEntropyLoss(
+        weight=weight_tensor,
+        label_smoothing=args.label_smoothing,
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
@@ -186,7 +236,7 @@ def run_training(args: argparse.Namespace, loaders: dict | None = None) -> dict:
         )
     }
     if device.type != "cpu":
-        cpu_model = Stage2Baseline()
+        cpu_model = _build_model(args)
         cpu_model.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
         speed["cpu"] = _speed_for_json(
             benchmark_inference(
@@ -198,6 +248,7 @@ def run_training(args: argparse.Namespace, loaders: dict | None = None) -> dict:
     size_mib = model_size_mb(model)  # MiB (1024*1024 byte)
     result = {
         "run_id": args.run_id,
+        "model": type(model).__name__,
         "commit": git["commit"],
         "git_dirty": git["dirty"],
         "seed": args.seed,
@@ -207,10 +258,10 @@ def run_training(args: argparse.Namespace, loaders: dict | None = None) -> dict:
         "data": "clean Group Split",
         "processed_dir": args.processed_dir,
         "input_size": [128, 128],
-        "augmentation": "none",
+        "augmentation": args.augment,
         "loss": "CrossEntropyLoss",
-        "class_weight": None,
-        "label_smoothing": 0.0,
+        "class_weight": weight_meta,
+        "label_smoothing": args.label_smoothing,
         "optimizer": "AdamW",
         "scheduler": "CosineAnnealingLR",
         "checkpoint_selection": (
