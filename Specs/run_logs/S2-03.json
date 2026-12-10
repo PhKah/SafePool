@@ -1,0 +1,191 @@
+{
+  "run_id": "S2-03",
+  "commit": "71bfb5a",
+  "git_dirty": true,
+  "seed": 42,
+  "device": "cuda",
+  "hardware": {
+    "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+    "torch_threads": 6,
+    "python": "3.13.9",
+    "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU"
+  },
+  "torch": "2.14.1+cu126",
+  "architecture": "GhostNet-style 2.50x",
+  "widths": [
+    40,
+    60,
+    100,
+    160,
+    240
+  ],
+  "data": "clean Group Split",
+  "processed_dir": "data/processed",
+  "input_size": [
+    128,
+    128
+  ],
+  "augmentation": "none",
+  "loss": "CrossEntropyLoss",
+  "class_weight": null,
+  "label_smoothing": 0.0,
+  "optimizer": "AdamW",
+  "scheduler": "CosineAnnealingLR",
+  "checkpoint_selection": "max(drowning_recall + macro_f1) tr\u00ean valid; s\u1ed1 b\u00e1o c\u00e1o c\u0169ng t\u00ednh tr\u00ean valid (ch\u01b0a d\u00f9ng test)",
+  "args": {
+    "processed_dir": "data/processed",
+    "run_id": "S2-03",
+    "out_dir": null,
+    "run_log_dir": "Specs/run_logs",
+    "epochs": 60,
+    "patience": 12,
+    "batch_size": 64,
+    "lr": 0.001,
+    "weight_decay": 0.0001,
+    "num_workers": 0,
+    "seed": 42,
+    "device": "auto",
+    "benchmark_warmup": 20,
+    "benchmark_iters": 100
+  },
+  "class_counts": {
+    "train": {
+      "0": 8093,
+      "1": 512,
+      "2": 7125
+    },
+    "valid": {
+      "0": 1999,
+      "1": 118,
+      "2": 870
+    }
+  },
+  "epochs_ran": 24,
+  "best_epoch": 12,
+  "stopped_early": true,
+  "train_time_s": 392.52171874046326,
+  "class_names": [
+    "Drowning",
+    "Person out of water",
+    "Swimming"
+  ],
+  "valid": {
+    "loss": 0.5054501281885332,
+    "drowning_recall": 0.8569284642321161,
+    "person_out_of_water_recall": 0.8559322033898306,
+    "swimming_recall": 0.8367816091954023,
+    "precision": [
+      0.9229525862068966,
+      0.8015873015873016,
+      0.7243781094527363
+    ],
+    "recall": [
+      0.8569284642321161,
+      0.8559322033898306,
+      0.8367816091954023
+    ],
+    "f1": [
+      0.8887159533073931,
+      0.8278688524590164,
+      0.7765333333333332
+    ],
+    "macro_precision": 0.8163059990823115,
+    "macro_recall": 0.8498807589391163,
+    "macro_f1": 0.8310393796999143,
+    "far": 0.14473684210526316,
+    "per_class": {
+      "Drowning": {
+        "recall": 0.8569284642321161,
+        "precision": 0.9229525862068966,
+        "f1": 0.8887159533073931,
+        "support": 1999
+      },
+      "Person out of water": {
+        "recall": 0.8559322033898306,
+        "precision": 0.8015873015873016,
+        "f1": 0.8278688524590164,
+        "support": 118
+      },
+      "Swimming": {
+        "recall": 0.8367816091954023,
+        "precision": 0.7243781094527363,
+        "f1": 0.7765333333333332,
+        "support": 870
+      }
+    },
+    "confusion_matrix": [
+      [
+        1713,
+        16,
+        270
+      ],
+      [
+        10,
+        101,
+        7
+      ],
+      [
+        133,
+        9,
+        728
+      ]
+    ],
+    "support": [
+      1999,
+      118,
+      870
+    ]
+  },
+  "params": 287763,
+  "trainable_params": 287763,
+  "macs_per_roi": 28748880,
+  "flops_per_roi": 57497760,
+  "flops_g_per_roi": 0.05749776,
+  "model_size_mb": 1.1222925186157227,
+  "model_size_mib": 1.1222925186157227,
+  "model_size_mb_decimal": 1.176809,
+  "speed": {
+    "cuda": {
+      "1": {
+        "median_ms_per_batch": 2.4122999966493808,
+        "p95_ms_per_batch": 3.25660000089556,
+        "ms_per_roi": 2.4122999966493808,
+        "roi_per_s": 414.5421387841366
+      },
+      "22": {
+        "median_ms_per_batch": 2.027899998211069,
+        "p95_ms_per_batch": 2.431000000797212,
+        "ms_per_roi": 0.09217727264595768,
+        "roi_per_s": 10848.661186156864
+      }
+    },
+    "cpu": {
+      "1": {
+        "median_ms_per_batch": 3.535899999405956,
+        "p95_ms_per_batch": 4.2777999988175,
+        "ms_per_roi": 3.535899999405956,
+        "roi_per_s": 282.81342802907426
+      },
+      "22": {
+        "median_ms_per_batch": 40.60120000212919,
+        "p95_ms_per_batch": 61.22060000052443,
+        "ms_per_roi": 1.8455090910058722,
+        "roi_per_s": 541.8559057083605
+      }
+    }
+  },
+  "reference_valid_seed42": {
+    "source": "Cell E stage2_algorithm_comparison, validation, seed 42",
+    "ghost_2.50x": {
+      "drowning_recall_pct": 83.042,
+      "far_pct": 7.389,
+      "macro_f1_pct": 83.75
+    },
+    "delta_vs_plain_cnn_pp": {
+      "drowning_recall": 1.251,
+      "far": -8.603,
+      "macro_f1": 4.477
+    }
+  },
+  "checkpoint": "runs\\S2-03\\best.pt"
+}
