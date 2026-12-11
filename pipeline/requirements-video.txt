@@ -1,0 +1,6 @@
+# Install on top of the project's base requirements.
+av>=14
+scipy>=1.11
+# ONNX export and CPU comparison.
+onnx>=1.16
+onnxruntime>=1.18

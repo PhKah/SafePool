@@ -20,6 +20,7 @@ env/
 data/raw/
 data/processed/
 data/stage1/
+data/video/
 
 *.zip
 *.tar.gz
@@ -37,3 +38,4 @@ experiments/
 PM/
 .hoa/
 .agents/
+latex-local/
