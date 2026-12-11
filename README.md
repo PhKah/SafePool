@@ -9,6 +9,7 @@
 - [Đặc tả bộ dữ liệu & EDA (`dataset_specs.md`)](Specs/dataset_specs.md)
 - [Lộ trình 5 giai đoạn 2-Stage From Scratch (`roadmap.md`)](Specs/roadmap.md)
 - [Bộ quy tắc thực nghiệm (`experiment_rules.md`)](Specs/experiment_rules.md) & [Nhật ký thực nghiệm Stage 1 (`experiment_log_stage1.md`)](Specs/experiment_log_stage1.md)
+- [Pipeline đánh giá ảnh và chạy video Gate 5](pipeline/README.md)
 
 ---
 
@@ -23,16 +24,19 @@ SafePool/
 │   ├── raw/          # [Local / Git-ignored] Ảnh gốc tải từ Roboflow (xem mục bên dưới)
 │   ├── splits/       # [Tracked on Git] Bộ chia tập sạch (clean Group Split) dùng chung
 │   ├── stage1/       # [Local / Git-ignored] Nhãn 1-lớp person & manifest Stage 1 (tự sinh bằng script)
-│   └── processed/    # [Local / Git-ignored] Ảnh ROI cắt cho Stage 2 (tự sinh bằng script)
-├── checkpoints/      # [Local / Git-ignored] Trọng số mô hình .pt / .onnx khi train & export
-├── src/              # [Tracked on Git] Mã nguồn datasets, models, engine, inference
-├── scripts/          # [Tracked on Git] Script chuẩn bị dữ liệu, sanity check & export ONNX
-├── tests/            # [Tracked on Git] Unit test kiểm tra split (0% leakage), shape, metrics
-└── Specs/            # [Tracked on Git] Đặc tả kỹ thuật, roadmap, experiment_log & run_logs
+│   ├── processed/    # [Local / Git-ignored] Ảnh ROI cắt cho Stage 2
+│   └── video/        # [Local / Git-ignored] Video mẫu cho Gate 5
+├── checkpoints/      # [Local / Git-ignored] Trọng số từ các lần huấn luyện
+├── pipeline/         # Đánh giá ảnh, suy luận video, tracking và export ONNX
+├── runs/             # [Local / Git-ignored] Kết quả đánh giá và video overlay
+├── src/              # Datasets, mô hình và vòng lặp huấn luyện
+├── scripts/          # Chuẩn bị dữ liệu, sanity check và audit mô hình
+├── tests/            # Unit test kiểm tra split, shape và metrics
+└── Specs/            # Đặc tả kỹ thuật, roadmap và nhật ký thực nghiệm
 ```
 
 > [!NOTE]
-> Thư mục `data/raw/`, `data/stage1/`, `data/processed/`, `checkpoints/` và các tệp trọng số/nén (`*.pt`, `*.onnx`, `*.zip`) nằm trong [`.gitignore`](.gitignore) nên không được đẩy lên Git. Thành viên mới sau khi `git clone` chỉ cần tải `data/raw/` theo hướng dẫn dưới đây và chạy các script tiền xử lý ở mục **Hướng dẫn chạy & Tái lập nhanh**.
+> Dữ liệu gốc, dữ liệu sinh ra, checkpoint và kết quả trong `runs/` được lưu cục bộ theo [`.gitignore`](.gitignore). Để đánh giá ảnh, cần chuẩn bị `data/raw/` và manifest Stage 1. Để chạy pipeline ảnh hoặc video, đặt checkpoint tương thích tại `pipeline/checkpoints/stage1.pt` và `pipeline/checkpoints/stage2.pt`.
 
 ---
 
@@ -135,9 +139,8 @@ python -m scripts.sanity_check --stage all --sanity-check
 # và tự động đối chiếu Standard NMS vs Gaussian Soft-NMS trên tập valid sạch)
 python -m src.train_stage1
 
-# Chạy thử nhanh vài batch (smoke test ~10 giây, không ghi đè checkpoint chính)
-python -m src.train_stage1 --epochs 2 --max-batches 5 \
-    --checkpoint checkpoints/tmp_s1.pt --summary checkpoints/tmp_s1.json
+# Chạy thử vài batch và ghi ra hai file thử riêng
+python -m src.train_stage1 --epochs 2 --max-batches 5 --checkpoint checkpoints/tmp_s1.pt --summary checkpoints/tmp_s1.json
 
 # Kiểm thử cắt lát đa chiều (Slicing Metrics) & xuất 30 mẫu lỗi tệ nhất trên tập valid sạch
 python -m scripts.audit_stage1_baseline
@@ -145,4 +148,18 @@ python -m scripts.audit_stage1_baseline
 
 ### 4. Huấn luyện & Đánh giá Stage 2 — ROI Behavior Classifier (`M1` Baseline)
 
-*(Đang triển khai tại nhánh `WP-3.1` — bổ sung lệnh chạy ngay khi hợp nhất).*
+Để tái lập cấu hình huấn luyện S2-01, dùng thư mục kết quả riêng. [Nhật ký S2-01](Specs/run_logs/S2-01_stage2_baseline.md)
+
+```bash
+python -m src.train_stage2_baseline --run-id S2-01 --out-dir runs/S2-01-reproduction --epochs 60 --batch-size 64 --lr 1e-3 --seed 42
+```
+
+### 5. Đánh giá ảnh và chạy video Gate 5
+
+```bash
+python -m pipeline.evaluate
+python -m pip install -r pipeline/requirements-video.txt
+python -m pipeline.video "data/video/Wavepool Lifeguard Rescue 9 - Spot the Drowning!.mp4" --sample-fps 4
+```
+
+Lượt đánh giá ảnh ghi `runs/pipeline/valid.json`. Lượt chạy video ghi overlay, timeline và log trong `runs/gate5/`. Xem [hướng dẫn pipeline](pipeline/README.md) để chọn nguồn RTSP hoặc xuất ONNX. [Notebook phân tích ảnh](pipeline/analyze_results.ipynb)
