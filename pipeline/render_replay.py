@@ -6,8 +6,7 @@ from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
 
-from .media import OverlayWriter, read_frames
-from .video import render
+from .media import OverlayWriter, read_frames, render
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,7 +53,7 @@ def render_replay(run_dir):
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     if summary.get("live"):
         raise ValueError("Cần một lượt MP4 offline để dựng lại theo FPS nguồn")
-    source = ROOT / summary["source"]
+    source = ROOT / Path(summary["source"].replace("\\", "/"))
     if not source.is_file():
         raise FileNotFoundError(source)
     with (run_dir / "predictions.jsonl").open(encoding="utf-8") as log:

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SafePool · Demo trực tiếp</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">S</span><span>SafePool</span></div>
+    <span class="connection" id="backend">Đang chờ nguồn</span>
+  </header>
+  <main>
+    <div class="heading">
+      <h1>Demo phát hiện đuối nước</h1>
+      <p>Phát video hoặc bật camera để xem các hộp dự đoán và cảnh báo.</p>
+    </div>
+    <div class="layout">
+      <section class="panel monitor" aria-label="Luồng video">
+        <div class="toolbar">
+          <div class="sources">
+            <button class="primary" id="open-file" type="button">Chọn video</button>
+            <input id="file" type="file" accept="video/*,.mp4,.webm,.mov,.m4v" hidden>
+            <button id="camera" type="button">Bật camera</button>
+            <button id="stop" type="button" disabled>Dừng</button>
+            <button id="fullscreen" type="button" title="Nhấn Esc để thoát" disabled>Phóng video</button>
+          </div>
+          <label class="profile" for="profile">Cấu hình
+            <select id="profile">
+              <option value="edge">8 ROI · Bật nhanh</option>
+              <option value="baseline">22 ROI · Bỏ phiếu 3/5</option>
+            </select>
+          </label>
+        </div>
+        <div class="stage" id="stage">
+          <video id="video" playsinline preload="metadata" aria-label="Video đang phân tích"></video>
+          <canvas id="overlay" aria-hidden="true"></canvas>
+          <button class="close-preview" id="close-preview" type="button" hidden>Thu nhỏ</button>
+          <div class="empty" id="empty">
+            <span class="empty-icon" aria-hidden="true">▶</span>
+            <strong>Chưa có nguồn video</strong>
+            <span>Chọn một clip hoặc bật camera.</span>
+          </div>
+        </div>
+        <div class="monitor-footer">
+          <span id="source">Chưa chọn nguồn</span>
+          <span id="status" role="status" aria-live="polite">Sẵn sàng</span>
+        </div>
+      </section>
+      <aside class="sidebar" aria-label="Thông tin suy luận">
+        <section class="panel metrics">
+          <h2>Khung suy luận gần nhất</h2>
+          <dl>
+            <div><dt>Cảnh báo đang bật</dt><dd id="active">—</dd></div>
+            <div><dt>Track</dt><dd id="track-count">—</dd></div>
+            <div><dt>ROI đã xử lý</dt><dd id="roi">—</dd></div>
+            <div><dt>Độ trễ xử lý</dt><dd id="latency">—</dd></div>
+          </dl>
+        </section>
+        <section class="panel activity">
+          <h2>Sự kiện cảnh báo</h2>
+          <p id="no-events">Chưa ghi nhận sự kiện.</p>
+          <ol id="events" aria-label="Sự kiện mới nhất"></ol>
+        </section>
+      </aside>
+    </div>
+    <footer>
+      <div class="legend" aria-label="Chú giải hộp">
+        <span><i class="dot observed"></i> Có kết quả phân loại</span>
+        <span><i class="dot pending"></i> Chưa phân loại khung này</span>
+        <span><i class="dot alert"></i> Đang cảnh báo</span>
+        <span><i class="dash"></i> Mất hộp quan sát</span>
+      </div>
+      <p>Bản trình diễn nghiên cứu · Cần người giám sát trực tiếp tại bể bơi.</p>
+    </footer>
+  </main>
+</body>
+</html>

@@ -6,6 +6,42 @@ from threading import Condition, Event, Thread
 from time import perf_counter
 
 import av
+from PIL import ImageDraw
+
+
+def render(image, record):
+    """Vẽ ID, loại box, xác suất và phiếu đang có lên ảnh RGB."""
+    draw = ImageDraw.Draw(image)
+    width, height = image.size
+    mode = record.get("preview_mode")
+    header = f"{record['timestamp_s']:.2f}s  frame {record['frame_index']}"
+    if mode:
+        header += f"  |  replay: {mode}"
+    draw.text((8, 8), header,
+              fill="white", stroke_width=2, stroke_fill="black")
+    for track in record["tracks"]:
+        x1, y1, x2, y2 = track["box_xyxy"]
+        coords = (x1 * width, y1 * height, x2 * width, y2 * height)
+        probability = track["p_drowning"]
+        color = "#ff574d" if track["alert"] else "#46efa1" if probability is not None else "#ffcc57"
+        if track["observed"]:
+            draw.rectangle(coords, outline=color, width=3)
+        else:
+            left, top, right, bottom = map(int, coords)
+            for x in range(left, right, 12):
+                draw.line((x, top, min(x + 7, right), top), fill=color, width=2)
+                draw.line((x, bottom, min(x + 7, right), bottom), fill=color, width=2)
+            for y in range(top, bottom, 12):
+                draw.line((left, y, left, min(y + 7, bottom)), fill=color, width=2)
+                draw.line((right, y, right, min(y + 7, bottom)), fill=color, width=2)
+        label = f"#{track['id']} {track['association']}"
+        if probability is not None:
+            label += f" {track['label']} D={probability:.2f}"
+        label += f" {track['positive_votes']}/{track['observations']}"
+        if track["alert"]:
+            label += " ALERT" if track["observed"] else " ALERT (LOST)"
+        draw.text((coords[0], max(0, coords[1] - 14)), label,
+                  fill=color, stroke_width=2, stroke_fill="black")
 
 
 @dataclass

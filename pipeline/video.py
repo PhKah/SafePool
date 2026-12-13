@@ -14,49 +14,14 @@ from urllib.parse import urlsplit
 
 import numpy as np
 import torch
-from PIL import ImageDraw
 
 from src.metrics import CLASS_NAMES
 from .inference import STAGE1_PATH, STAGE2_PATH, TwoStagePipeline
 from .export_onnx import OnnxPipeline, checksum
-from .media import LatestFrame, OverlayWriter, read_frames, sample_file
-from .temporal import TemporalVotes
+from .media import LatestFrame, OverlayWriter, read_frames, render, sample_file
+from .roi_scheduler import focus_evidence, select_rois
+from .temporal import TemporalVotes, evidence_allowed
 from .tracking import ByteTracker, xyxy
-
-
-def render(image, record):
-    """Vẽ ID, loại box, xác suất và phiếu đang có lên ảnh RGB."""
-    draw = ImageDraw.Draw(image)
-    width, height = image.size
-    mode = record.get("preview_mode")
-    header = f"{record['timestamp_s']:.2f}s  frame {record['frame_index']}"
-    if mode:
-        header += f"  |  replay: {mode}"
-    draw.text((8, 8), header,
-              fill="white", stroke_width=2, stroke_fill="black")
-    for track in record["tracks"]:
-        x1, y1, x2, y2 = track["box_xyxy"]
-        coords = (x1 * width, y1 * height, x2 * width, y2 * height)
-        probability = track["p_drowning"]
-        color = "#ff574d" if track["alert"] else "#46efa1" if probability is not None else "#ffcc57"
-        if track["observed"]:
-            draw.rectangle(coords, outline=color, width=3)
-        else:
-            left, top, right, bottom = map(int, coords)
-            for x in range(left, right, 12):
-                draw.line((x, top, min(x + 7, right), top), fill=color, width=2)
-                draw.line((x, bottom, min(x + 7, right), bottom), fill=color, width=2)
-            for y in range(top, bottom, 12):
-                draw.line((left, y, left, min(y + 7, bottom)), fill=color, width=2)
-                draw.line((right, y, right, min(y + 7, bottom)), fill=color, width=2)
-        label = f"#{track['id']} {track['association']}"
-        if probability is not None:
-            label += f" {track['label']} D={probability:.2f}"
-        label += f" {track['positive_votes']}/{track['observations']}"
-        if track["alert"]:
-            label += " ALERT"
-        draw.text((coords[0], max(0, coords[1] - 14)), label,
-                  fill=color, stroke_width=2, stroke_fill="black")
 
 
 class LivePreview:
@@ -99,7 +64,8 @@ class LivePreview:
             raise self.error
 
 
-def process_frame(model, tracker, votes, frame, max_rois, last_classified):
+def process_frame(model, tracker, votes, frame, max_rois, last_classified, *,
+                  reserve_rois=0, focus_rois=0, focus_revisit_s=0.0, max_alert_box_area=1.0):
     """Chạy detector, ghép track, phân loại ROI trong hạn mức và cập nhật cảnh báo."""
     begin = perf_counter()
     image = frame.video_frame.to_image()
@@ -108,9 +74,9 @@ def process_frame(model, tracker, votes, frame, max_rois, last_classified):
     detected = perf_counter()
     tracks = tracker.update(boxes, scores, frame.timestamp)
     eligible = [track for track in tracks if track.detection is not None and track.hits >= tracker.min_hits]
-    eligible.sort(key=lambda track: (track.id not in votes.alerts,
-                                     last_classified.get(track.id, -1), -scores[track.detection], track.id))
-    selected = eligible[:max_rois]
+    evidence = focus_evidence(eligible, votes, last_classified, frame.timestamp, focus_revisit_s) if focus_rois else {}
+    selected = select_rois(eligible, scores, votes.alerts, last_classified, max_rois, reserve_rois,
+                           focus_rois=focus_rois, evidence=evidence)
     tracked = perf_counter()
     indices = [track.detection for track in selected]
     probabilities = model.classify(image, boxes[indices])
@@ -121,8 +87,9 @@ def process_frame(model, tracker, votes, frame, max_rois, last_classified):
     track_ids = [track.id for track in tracks]
     for track_id in set(last_classified) - set(track_ids):
         del last_classified[track_id]
-    states, changes = votes.update(frame.timestamp, track_ids,
-                                   {track_id: float(p[0]) for track_id, p in by_id.items()})
+    observations = {track.id: float(p[0]) for track, p in zip(selected, probabilities)
+                    if evidence_allowed(boxes[track.detection], max_alert_box_area)}
+    states, changes = votes.update(frame.timestamp, track_ids, observations)
     track_rows = []
     for track in tracks:
         index = track.detection
@@ -136,6 +103,7 @@ def process_frame(model, tracker, votes, frame, max_rois, last_classified):
             "p_drowning": None if p is None else float(p[0]),
             "label": None if p is None else CLASS_NAMES[int(p.argmax())],
             "roi_skipped": index is not None and track.hits >= tracker.min_hits and p is None,
+            "alert_observation_used": track.id in observations,
             **states[track.id],
         })
     done = perf_counter()
@@ -147,7 +115,9 @@ def process_frame(model, tracker, votes, frame, max_rois, last_classified):
         "detections": [{"box_xyxy": box, "person_score": score}
                        for box, score in zip(boxes.tolist(), scores.tolist())],
         "tracks": track_rows, "roi_count": len(selected), "roi_skipped": len(eligible) - len(selected),
-        "single_frame_alert": any(p[0] >= votes.probability for p in by_id.values()),
+        "focus_candidates": len(evidence),
+        "focus_candidates_classified": sum(track.id in evidence for track in selected),
+        "single_frame_alert": any(p >= votes.probability for p in observations.values()),
         "temporal_alert": bool(votes.alerts),
         "latency_ms": dict(zip(("rgb", "stage1_and_nms", "tracking", "crop_and_stage2",
                                 "votes_and_output_data", "total"), (value * 1000 for value in stages))),
@@ -199,13 +169,22 @@ def safe_source(source):
 def run(args):
     """Điều phối một phiên video, lưu ảnh hoặc overlay tùy chế độ, nhật ký và thống kê độ trễ."""
     torch.set_num_threads(args.cpu_threads)
-    model = (OnnxPipeline(args.onnx_dir, args.cpu_threads) if args.onnx_dir is not None
-             else TwoStagePipeline(device=args.device))
-    checkpoint_sha256 = (model.checkpoint_sha256 if args.onnx_dir is not None else
-                         {"stage1": checksum(STAGE1_PATH), "stage2": checksum(STAGE2_PATH)})
+    if args.onnx_dir is not None:
+        model = OnnxPipeline(args.onnx_dir, args.cpu_threads)
+        checkpoint_sha256 = model.checkpoint_sha256
+    else:
+        checkpoint_paths = {"stage1": STAGE1_PATH, "stage2": STAGE2_PATH}
+        checkpoint_sha256 = {name: checksum(path) for name, path in checkpoint_paths.items()}
+        model = TwoStagePipeline(device=args.device)
+        if any(checksum(path) != checkpoint_sha256[name] for name, path in checkpoint_paths.items()):
+            raise RuntimeError("Checkpoint changed while loading; start a new video run")
     tracker = ByteTracker(args.track_high, args.track_low, args.track_new, args.match_iou,
                           args.low_match_iou, args.lost_seconds)
-    votes = TemporalVotes(args.votes, args.window, args.vote_age, args.drowning_threshold)
+    votes = TemporalVotes(args.votes, args.window, args.vote_age, args.drowning_threshold,
+                          method=args.alert_method, release_threshold=args.release_threshold,
+                          release_votes=args.release_votes, ema_tau=args.ema_tau,
+                          support_age=args.support_age, strong_threshold=args.strong_threshold,
+                          strong_age=args.strong_age)
     output = args.out_dir or Path("runs/gate5") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     output.mkdir(parents=True)
     if args.save_frames:
@@ -241,7 +220,12 @@ def run(args):
             for frame in frames:
                 if args.duration is not None and frame.timestamp >= args.duration:
                     break
-                image, record, changes = process_frame(model, tracker, votes, frame, args.max_rois, last_classified)
+                image, record, changes = process_frame(
+                    model, tracker, votes, frame, args.max_rois, last_classified,
+                    reserve_rois=args.reserve_rois, focus_rois=args.focus_rois,
+                    focus_revisit_s=args.focus_revisit_s,
+                    max_alert_box_area=args.max_alert_box_area,
+                )
                 if args.save_frames:
                     rel = f"frames/frame_{frame.index:08d}.jpg"
                     image.save(output / rel, quality=90)
@@ -304,7 +288,7 @@ def run(args):
         "age_since_decoded_ms": {"p50": float(np.percentile(ages, 50)), "p95": float(np.percentile(ages, 95))},
     })
     (output / "summary.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
-    if not args.live:
+    if not args.live and not args.no_timeline:
         timeline(output / "timeline.png", log_path, event_path, args.drowning_threshold)
     print(json.dumps(stats, indent=2))
     print(f"Outputs: {output.resolve()}")
@@ -323,6 +307,12 @@ def main():
     parser.add_argument("--onnx-dir", type=Path, help="Use a verified ONNX export on the CPU")
     parser.add_argument("--cpu-threads", type=int, default=6)
     parser.add_argument("--max-rois", type=int, default=22)
+    parser.add_argument("--reserve-rois", type=int, default=0,
+                        help="Reserve Stage 2 slots for tracks without alerts")
+    parser.add_argument("--focus-rois", type=int, default=0,
+                        help="Reserve slots to recheck tracks with recent positive evidence before they alert")
+    parser.add_argument("--focus-revisit-s", type=float, default=0.0,
+                        help="Minimum source time between Stage 2 classification and the next focused slot")
     parser.add_argument("--track-low", type=float, default=0.10)
     parser.add_argument("--track-high", type=float, default=0.25)
     parser.add_argument("--track-new", type=float, default=0.25)
@@ -333,8 +323,21 @@ def main():
     parser.add_argument("--window", type=int, default=5)
     parser.add_argument("--vote-age", type=float, default=1.5)
     parser.add_argument("--drowning-threshold", type=float, default=0.60)
+    parser.add_argument("--alert-method", choices=("votes", "hysteresis", "ema"), default="votes")
+    parser.add_argument("--release-threshold", type=float, default=0.45)
+    parser.add_argument("--release-votes", type=int, default=2)
+    parser.add_argument("--ema-tau", type=float, default=0.5, help="EMA time constant in seconds")
+    parser.add_argument("--support-age", type=float,
+                        help="Hysteresis timeout in seconds since the latest positive observation")
+    parser.add_argument("--strong-threshold", type=float,
+                        help="Hysteresis can start on two consecutive observations above this higher threshold")
+    parser.add_argument("--strong-age", type=float, default=0.75,
+                        help="Maximum source time between the two strong observations")
+    parser.add_argument("--max-alert-box-area", type=float, default=1.0,
+                        help="Treat crops above this frame area fraction as missing alert evidence")
     parser.add_argument("--save-frames", action="store_true", help="Export the sampled, unannotated MP4 frames")
     parser.add_argument("--no-overlay", action="store_true")
+    parser.add_argument("--no-timeline", action="store_true")
     args = parser.parse_args()
     if not (0 <= args.track_low < args.track_high <= args.track_new <= 1):
         parser.error("Require 0 <= track-low < track-high <= track-new <= 1")
@@ -342,6 +345,24 @@ def main():
         parser.error("Invalid IoU or behavior threshold")
     if not (1 <= args.votes <= args.window and args.cpu_threads > 0 and args.max_rois > 0):
         parser.error("Require positive CPU/ROI counts and 1 <= votes <= window")
+    if not (0 <= args.reserve_rois and 0 <= args.focus_rois
+            and args.reserve_rois + args.focus_rois <= args.max_rois and 0 < args.max_alert_box_area <= 1):
+        parser.error("Require nonnegative reserved and focused slots within max-rois and valid max alert box area")
+    if not (np.isfinite(args.focus_revisit_s) and args.focus_revisit_s >= 0):
+        parser.error("Focus revisit interval must be finite and nonnegative")
+    if args.support_age is not None and (args.alert_method != "hysteresis" or not 0 < args.support_age <= args.vote_age):
+        parser.error("Support age requires hysteresis and must be within (0, vote-age]")
+    if args.strong_threshold is not None and (
+        args.alert_method != "hysteresis" or not args.drowning_threshold < args.strong_threshold <= 1
+        or not 0 < args.strong_age <= args.vote_age or args.window < 2
+    ):
+        parser.error("Strong evidence requires hysteresis, a higher threshold and a window of at least two")
+    if args.alert_method != "votes" and not 0 <= args.release_threshold < args.drowning_threshold:
+        parser.error("Release threshold must be lower than drowning threshold")
+    if args.alert_method == "hysteresis" and not 1 <= args.release_votes <= args.window:
+        parser.error("Release votes must fit the window")
+    if args.alert_method == "ema" and not (np.isfinite(args.ema_tau) and args.ema_tau > 0):
+        parser.error("EMA tau must be finite and positive")
     times = [args.sample_fps, args.lost_seconds, args.vote_age]
     if args.duration is not None:
         times.append(args.duration)

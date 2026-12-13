@@ -10,6 +10,7 @@
 - [Lộ trình 5 giai đoạn 2-Stage From Scratch (`roadmap.md`)](Specs/roadmap.md)
 - [Bộ quy tắc thực nghiệm (`experiment_rules.md`)](Specs/experiment_rules.md) & [Nhật ký thực nghiệm Stage 1 (`experiment_log_stage1.md`)](Specs/experiment_log_stage1.md)
 - [Pipeline đánh giá ảnh và chạy video Gate 5](pipeline/README.md)
+- [Demo trực tiếp qua video hoặc camera](demo/README.md)
 
 ---
 
@@ -27,6 +28,7 @@ SafePool/
 │   ├── processed/    # [Local / Git-ignored] Ảnh ROI cắt cho Stage 2
 │   └── video/        # [Local / Git-ignored] Video mẫu cho Gate 5
 ├── checkpoints/      # [Local / Git-ignored] Trọng số từ các lần huấn luyện
+├── demo/             # Giao diện trình duyệt cho video và camera
 ├── pipeline/         # Đánh giá ảnh, suy luận video, tracking và export ONNX
 ├── runs/             # [Local / Git-ignored] Kết quả đánh giá và video overlay
 ├── src/              # Datasets, mô hình và vòng lặp huấn luyện

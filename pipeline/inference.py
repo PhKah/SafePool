@@ -13,6 +13,7 @@ from scripts.prepare_roi_dataset import crop_roi_with_context
 from src.engine.trainer import get_device
 from src.metrics import NUM_CLASSES
 from src.models.stage1_baseline import decode_stage1_outputs
+from src.models.stage2_GhostNetV2 import Stage2GhostNetV2
 from src.models.stage2_baseline import Stage2Baseline
 from src.train_stage1 import build_stage1_model_and_loss
 
@@ -20,6 +21,19 @@ from src.train_stage1 import build_stage1_model_and_loss
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
 STAGE1_PATH = CHECKPOINT_DIR / "stage1.pt"
 STAGE2_PATH = CHECKPOINT_DIR / "stage2.pt"
+
+
+def load_stage2(path: Path):
+    """Nạp mô hình tương ứng với state_dict tại đường dẫn checkpoint cố định."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if "blocks.0.ghost1.primary.0.weight" in state:
+        model = Stage2GhostNetV2()
+    elif "features.0.0.weight" in state:
+        model = Stage2Baseline()
+    else:
+        raise ValueError(f"Unsupported Stage 2 state_dict: {path}")
+    model.load_state_dict(state)
+    return model
 
 
 @dataclass
@@ -63,9 +77,7 @@ class TwoStagePipeline:
         if self.logit_shifts is None and loss_type == "fpn_iou_aware":
             self.logit_shifts = (math.log(2.0), 0.0)
 
-        self.stage2 = Stage2Baseline()
-        self.stage2.load_state_dict(torch.load(STAGE2_PATH, map_location="cpu", weights_only=True))
-        self.stage2.to(self.device).eval()
+        self.stage2 = load_stage2(STAGE2_PATH).to(self.device).eval()
 
     def _forward_stage1(self, inputs):
         """Chạy backbone và các head phát hiện người bằng backend PyTorch."""
